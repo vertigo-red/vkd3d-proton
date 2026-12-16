@@ -465,7 +465,11 @@ static void dxgi_vk_swap_chain_wait_semaphore(struct dxgi_vk_swap_chain *chain,
     wait_info.pSemaphores = &vk_timeline;
     wait_info.pValues = &value;
     wait_info.semaphoreCount = 1;
-    vr = VK_CALL(vkWaitSemaphores(chain->queue->device->vk_device, &wait_info, UINT64_MAX));
+    if (chain->queue->rdr)
+        vr = vkd3d_rdr_wait(chain->queue, vk_timeline == chain->present.vk_complete_semaphore ?
+                "present" : "internal-blit", &wait_info, UINT64_MAX);
+    else
+        vr = VK_CALL(vkWaitSemaphores(chain->queue->device->vk_device, &wait_info, UINT64_MAX));
     if (vr)
         ERR("Failed to wait for present semaphore, vr %d.\n", vr);
 }
@@ -2323,7 +2327,11 @@ static void dxgi_vk_swap_chain_present_signal_blit_semaphore(struct dxgi_vk_swap
     submit_info.pSignalSemaphoreInfos = &signal_semaphore_info;
 
     vk_queue = vkd3d_queue_acquire(chain->queue->vkd3d_queue);
+    if (chain->queue->rdr)
+        vkd3d_rdr_begin_submit(chain->queue, "present", present_count, 0, &submit_info, 1);
     vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit_info, VK_NULL_HANDLE));
+    if (chain->queue->rdr)
+        vkd3d_rdr_end_submit(chain->queue, vr);
     vkd3d_queue_release(chain->queue->vkd3d_queue);
 
     /* Mark frame boundary. */
@@ -2667,7 +2675,16 @@ static bool dxgi_vk_swap_chain_submit_blit(struct dxgi_vk_swap_chain *chain, uin
     submit_infos[1].signalSemaphoreInfoCount = 2;
     submit_infos[1].pSignalSemaphoreInfos = &signal_semaphore_info[1];
 
+    if (chain->queue->rdr)
+        vkd3d_rdr_begin_submit(chain->queue, "blit", chain->present.present_count + 1,
+                0, submit_infos, ARRAY_SIZE(submit_infos));
     vr = VK_CALL(vkQueueSubmit2(vk_queue, ARRAY_SIZE(submit_infos), submit_infos, VK_NULL_HANDLE));
+    if (chain->queue->rdr)
+    {
+        vkd3d_rdr_end_submit(chain->queue, vr);
+        if (vr == VK_SUCCESS)
+            vkd3d_rdr_blit_submitted(chain->queue, chain->frame_latency_internal, &signal_semaphore_info[2]);
+    }
     vkd3d_queue_release(chain->queue->vkd3d_queue);
     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
 

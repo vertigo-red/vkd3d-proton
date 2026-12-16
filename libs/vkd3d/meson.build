@@ -89,6 +89,7 @@ vkd3d_src = [
   'acceleration_structure.c',
   'opacity_micromap.c',
   'swapchain.c',
+  'rdr_queue.c',
   'queue_timeline.c',
   'address_binding_tracker.c',
   'workgraphs.c'

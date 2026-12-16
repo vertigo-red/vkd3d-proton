@@ -3946,6 +3946,7 @@ struct d3d12_command_queue
     bool stagger_submissions;
 
     struct vkd3d_fence_worker fence_worker;
+    struct vkd3d_rdr_queue *rdr;
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
     struct dxgi_vk_swap_chain_factory vk_swap_chain_factory;
@@ -3986,6 +3987,17 @@ struct d3d12_command_queue
         size_t tracked_count;
     } sparse;
 };
+
+/* Optional DIRECT queue diagnostics for the RDR station hang. */
+void vkd3d_rdr_init(struct d3d12_command_queue *queue);
+void vkd3d_rdr_begin_submit(struct d3d12_command_queue *queue, const char *kind, uint64_t present,
+        unsigned int lists, const VkSubmitInfo2 *submits, unsigned int count);
+void vkd3d_rdr_end_submit(struct d3d12_command_queue *queue, VkResult vr);
+void vkd3d_rdr_blit_submitted(struct d3d12_command_queue *queue, unsigned int latency,
+        const VkSemaphoreSubmitInfo *signal);
+void vkd3d_rdr_before_execute(struct d3d12_command_queue *queue);
+VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *source,
+        const VkSemaphoreWaitInfo *wait, uint64_t timeout);
 
 HRESULT d3d12_command_queue_create(struct d3d12_device *device,
         const D3D12_COMMAND_QUEUE_DESC *desc, uint32_t vk_family_index, struct d3d12_command_queue **queue);

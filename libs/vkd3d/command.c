@@ -649,7 +649,10 @@ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *wor
         if (VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS) || VKD3D_CONFIG_FLAG_IS_SET(FAULT))
             timeout = 5000000000ull;
 
-        vr = VK_CALL(vkWaitSemaphores(device->vk_device, &wait_info, timeout));
+        if (queue->rdr && fence->fence_info.vk_semaphore == queue->vkd3d_queue->submission_timeline)
+            vr = vkd3d_rdr_wait(queue, "fence", &wait_info, timeout);
+        else
+            vr = VK_CALL(vkWaitSemaphores(device->vk_device, &wait_info, timeout));
 
         if (vr == VK_SUCCESS && fence->fence_info.vk_semaphore == queue->vkd3d_queue->submission_timeline)
             vkd3d_queue_update_observed_cpu_timeline(queue->vkd3d_queue, fence->fence_info.vk_semaphore_value);
@@ -23591,6 +23594,7 @@ VKD3D_METHODENTRY_NONSTATIC(ULONG) d3d12_command_queue_Release(ID3D12CommandQueu
 
         vkd3d_fence_worker_stop(&command_queue->fence_worker, device);
 
+        vkd3d_free(command_queue->rdr);
         vkd3d_free(command_queue->submissions);
         vkd3d_free(command_queue->wait_semaphores);
         vkd3d_free(command_queue->wait_fences);
@@ -24976,8 +24980,12 @@ static void d3d12_command_queue_flush_waiters(struct d3d12_command_queue *comman
         submit_info.signalSemaphoreInfoCount = 1;
         submit_info.pSignalSemaphoreInfos = &signal_semaphore;
 
+        if (command_queue->rdr)
+            vkd3d_rdr_begin_submit(command_queue, "flush", 0, 0, &submit_info, 1);
         if ((vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit_info, VK_NULL_HANDLE))))
             ERR("Failed to submit semaphore waits, vr %d.\n", vr);
+        if (command_queue->rdr)
+            vkd3d_rdr_end_submit(command_queue, vr);
 
         if (vr == VK_SUCCESS && (wait_flags & VKD3D_WAIT_SEMAPHORES_SERIALIZING))
             command_queue->serializing_semaphore_signaled = false;
@@ -25696,6 +25704,9 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     TRACE("queue %p, command_list_count %u, command_lists %p.\n",
           command_queue, exec->cmd_count, exec->cmd);
 
+    if (command_queue->rdr)
+        vkd3d_rdr_before_execute(command_queue);
+
     stagger_submissions = d3d12_command_queue_needs_staggered_submissions(command_queue);
 
     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
@@ -25902,6 +25913,10 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
          * in a submit is not a fallback submit. */
         assert(!is_last || command_queue->serializing_semaphore || !fallback);
 
+        if (command_queue->rdr)
+            vkd3d_rdr_begin_submit(command_queue, fallback ? "fallback" : "execute", 0,
+                    exec->num_command_allocators, submit_desc, num_submits);
+
         if (fallback)
         {
             VkQueue vk_fallback_queue;
@@ -25918,6 +25933,9 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
         {
             ERR("Failed to submit queue(s), vr %d.\n", vr);
         }
+
+        if (command_queue->rdr)
+            vkd3d_rdr_end_submit(command_queue, vr);
 
         if (is_first)
             d3d12_command_queue_finalize_waits(command_queue, vr);
@@ -26765,6 +26783,7 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
 
     d3d12_device_add_ref(queue->device = device);
 
+    vkd3d_rdr_init(queue);
     if (FAILED(hr = vkd3d_fence_worker_start(&queue->fence_worker, queue, device)))
         goto fail_fence_worker_start;
 
@@ -26780,7 +26799,8 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
 
 fail_pthread_create:
     vkd3d_fence_worker_stop(&queue->fence_worker, device);
-fail_fence_worker_start:;
+fail_fence_worker_start:
+    vkd3d_free(queue->rdr);
 fail_swapchain_factory:
     vkd3d_private_store_destroy(&queue->private_store);
 fail_private_store:
