@@ -9279,7 +9279,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
         VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
 
     if (list->rdr_probe)
-        vkd3d_rdr_mark(list, VKD3D_RDR_INDEXED, index_count_per_instance, instance_count, start_index_location);
+        vkd3d_rdr_mark(list, VKD3D_RDR_INDEXED, index_count_per_instance, instance_count, start_vertex_location);
     VKD3D_BREADCRUMB_AUX32(index_count_per_instance);
     VKD3D_BREADCRUMB_AUX32(instance_count);
     VKD3D_BREADCRUMB_AUX32(start_vertex_location);
