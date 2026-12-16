@@ -173,7 +173,7 @@ void vkd3d_rdr_mark(struct d3d12_command_list *list, enum vkd3d_rdr_marker kind,
     probe->count++;
 }
 
-void vkd3d_rdr_probe_sample(const struct d3d12_device *device, const struct vkd3d_rdr_probe *probe,
+void vkd3d_rdr_probe_sample(const struct d3d12_device *device, struct vkd3d_rdr_probe *probe,
         uint64_t target, bool stalled)
 {
     static const char *const labels[] = {"begin", "draw", "indexed", "dispatch", "indirect", "end"};

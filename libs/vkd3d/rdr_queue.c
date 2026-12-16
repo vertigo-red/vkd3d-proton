@@ -50,7 +50,7 @@ struct vkd3d_rdr_queue
      * Only the fence worker updates the sample count. */
     pthread_mutex_t present_lock;
     VkSemaphore present_semaphore;
-    bool probe;
+    bool track_present;
     uint64_t samples;
 
     /* Only the submission thread touches the fields below after init. */
@@ -91,22 +91,29 @@ void vkd3d_rdr_init(struct d3d12_command_queue *queue)
         return;
     spinlock_init(&queue->rdr->lock);
     queue->rdr->gate = gate;
-    if (probe && !pthread_mutex_init(&queue->rdr->present_lock, NULL))
-        queue->rdr->probe = true;
+    if (probe)
+    {
+        if (!pthread_mutex_init(&queue->rdr->present_lock, NULL))
+            queue->rdr->track_present = true;
+        else
+            WARN("RDRQ post-present tracking unavailable.\n");
+        if (!queue->vkd3d_queue->timestamp_bits || !vkd3d_rdr_probe_enabled(queue->device))
+            WARN("RDRQ GPU timestamps unavailable on this device or queue.\n");
+    }
     INFO("RDRQ mode=%s queue=%p gpu=%s timeline=%#"PRIx64".\n",
             mode, queue, gpu, (uint64_t)queue->vkd3d_queue->submission_timeline);
 }
 
 void vkd3d_rdr_destroy(struct vkd3d_rdr_queue *rdr)
 {
-    if (rdr && rdr->probe)
+    if (rdr && rdr->track_present)
         pthread_mutex_destroy(&rdr->present_lock);
     vkd3d_free(rdr);
 }
 
 void vkd3d_rdr_track_present(struct vkd3d_rdr_queue *rdr, VkSemaphore semaphore, bool destroy)
 {
-    if (!rdr->probe)
+    if (!rdr->track_present)
         return;
 
     pthread_mutex_lock(&rdr->present_lock);
@@ -186,6 +193,26 @@ static void rdr_log_counter(const struct d3d12_device *device, VkSemaphore semap
     ERR("RDRQ counter=%#"PRIx64" query_vr=%d value=%"PRIu64".\n", (uint64_t)semaphore, vr, value);
 }
 
+static void rdr_log_present(const struct d3d12_command_queue *queue)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
+    struct vkd3d_rdr_queue *rdr = queue->rdr;
+    uint64_t value = 0;
+    VkSemaphore semaphore;
+    VkResult vr;
+
+    pthread_mutex_lock(&rdr->present_lock);
+    if (!(semaphore = rdr->present_semaphore))
+    {
+        pthread_mutex_unlock(&rdr->present_lock);
+        WARN("RDRQ post-present signal not tracked yet.\n");
+        return;
+    }
+    vr = VK_CALL(vkGetSemaphoreCounterValue(queue->device->vk_device, semaphore, &value));
+    pthread_mutex_unlock(&rdr->present_lock);
+    ERR("RDRQ post-present counter=%#"PRIx64" query_vr=%d value=%"PRIu64".\n", (uint64_t)semaphore, vr, value);
+}
+
 static void rdr_dump(const struct d3d12_command_queue *queue, const char *source,
         const VkSemaphoreWaitInfo *wait, VkResult vr)
 {
@@ -259,7 +286,7 @@ static void rdr_dump(const struct d3d12_command_queue *queue, const char *source
 }
 
 VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *source,
-        const VkSemaphoreWaitInfo *wait, uint64_t timeout, const struct vkd3d_rdr_probe *probe)
+        const VkSemaphoreWaitInfo *wait, uint64_t timeout, struct vkd3d_rdr_probe *probe)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
     struct vkd3d_rdr_queue *rdr = queue->rdr;
@@ -273,16 +300,15 @@ VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *sou
     else if (vr != VK_SUCCESS)
     {
         rdr_dump(queue, source, wait, vr);
-        if (vr == VK_TIMEOUT && rdr->probe)
+        if (vr == VK_TIMEOUT && (rdr->track_present || probe))
         {
+            if (rdr->track_present)
+                rdr_log_present(queue);
+            INFO("RDRQ probe target=%"PRIu64" recording=%u.\n", wait->pValues[0], (unsigned int)!!probe);
+            /* Preserve the timeline evidence if the query read itself stalls. */
+            vkd3d_dbg_flush();
             if (probe)
                 vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], true);
-
-            pthread_mutex_lock(&rdr->present_lock);
-            if (rdr->present_semaphore)
-                rdr_log_counter(queue->device, rdr->present_semaphore);
-            pthread_mutex_unlock(&rdr->present_lock);
-            vkd3d_dbg_flush();
         }
         if (vr == VK_TIMEOUT && timeout == UINT64_MAX)
         {
