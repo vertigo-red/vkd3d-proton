@@ -466,6 +466,7 @@ struct vkd3d_waiting_fence_submission_info
 {
     struct d3d12_command_allocator **command_allocators;
     size_t num_command_allocators;
+    struct vkd3d_rdr_probe *rdr_probe;
 };
 
 static void vkd3d_waiting_fence_release_submission(struct vkd3d_fence_worker *worker,
@@ -650,7 +651,11 @@ static void vkd3d_wait_for_gpu_timeline_semaphore(struct vkd3d_fence_worker *wor
             timeout = 5000000000ull;
 
         if (queue->rdr && fence->fence_info.vk_semaphore == queue->vkd3d_queue->submission_timeline)
-            vr = vkd3d_rdr_wait(queue, "fence", &wait_info, timeout);
+        {
+            const struct vkd3d_waiting_fence_submission_info *info = (const void *)fence->fence_info.userdata;
+            vr = vkd3d_rdr_wait(queue, "fence", &wait_info, timeout,
+                    fence->fence_info.release_callback == vkd3d_waiting_fence_release_submission ? info->rdr_probe : NULL);
+        }
         else
             vr = VK_CALL(vkWaitSemaphores(device->vk_device, &wait_info, timeout));
 
@@ -2784,6 +2789,8 @@ static ULONG d3d12_command_allocator_dec_ref(struct d3d12_command_allocator *all
             d3d12_command_list_allocator_destroyed(allocator->current_command_list);
 
         d3d12_command_allocator_free_resources(allocator);
+        if (allocator->rdr_probes)
+            vkd3d_rdr_probe_reset(allocator, true);
         vkd3d_free(allocator->buffer_views);
         vkd3d_free(allocator->views);
         vkd3d_free(allocator->pipelines);
@@ -2968,6 +2975,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_allocator_Reset(ID3D12CommandAllo
     device = allocator->device;
 
     d3d12_command_allocator_free_resources(allocator);
+    if (allocator->rdr_probes)
+        vkd3d_rdr_probe_reset(allocator, false);
 
     vkd3d_queue_timeline_trace_register_instantaneous(&device->queue_timeline_trace,
             VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_COMMAND_ALLOCATOR_RESET,
@@ -3157,6 +3166,8 @@ static HRESULT d3d12_command_allocator_init(struct d3d12_command_allocator *allo
     allocator->refcount = 1;
     allocator->internal_refcount = 1;
     allocator->type = type;
+    allocator->rdr_probe_enabled = type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+            queue_family->timestamp_bits && vkd3d_rdr_probe_enabled(device);
 
     command_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     command_pool_info.pNext = NULL;
@@ -6888,6 +6899,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(d3d12_command_list_ifa
     if (list->cmd.vk_cleanup_commands)
         d3d12_command_list_debug_mark_end_region(list);
 
+    if (list->rdr_probe)
+        vkd3d_rdr_mark(list, VKD3D_RDR_END, 0, 0, 0);
+
     if ((vr = VK_CALL(vkEndCommandBuffer(list->cmd.vk_command_buffer))) < 0)
     {
         WARN("Failed to end command buffer, vr %d.\n", vr);
@@ -7278,7 +7292,10 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Reset(d3d12_command_list_ifa
     if (SUCCEEDED(hr = d3d12_command_allocator_allocate_command_buffer(allocator_impl, list)))
     {
         list->allocator = allocator_impl;
+        list->rdr_probe = NULL;
         d3d12_command_list_reset_state(list, initial_pipeline_state);
+        if (allocator_impl->rdr_probe_enabled)
+            vkd3d_rdr_probe_begin(list);
     }
 
     return hr;
@@ -9184,6 +9201,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_lis
     else
         VK_CALL(vkCmdDrawIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
 
+    if (list->rdr_probe)
+        vkd3d_rdr_mark(list, VKD3D_RDR_DRAW, vertex_count_per_instance, instance_count, start_vertex_location);
     VKD3D_BREADCRUMB_AUX32(vertex_count_per_instance);
     VKD3D_BREADCRUMB_AUX32(instance_count);
     VKD3D_BREADCRUMB_AUX32(start_vertex_location);
@@ -9259,6 +9278,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
     else
         VK_CALL(vkCmdDrawIndexedIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset, 1, 0));
 
+    if (list->rdr_probe)
+        vkd3d_rdr_mark(list, VKD3D_RDR_INDEXED, index_count_per_instance, instance_count, start_index_location);
     VKD3D_BREADCRUMB_AUX32(index_count_per_instance);
     VKD3D_BREADCRUMB_AUX32(instance_count);
     VKD3D_BREADCRUMB_AUX32(start_vertex_location);
@@ -9450,6 +9471,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
     else
         VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset));
 
+    if (list->rdr_probe)
+        vkd3d_rdr_mark(list, VKD3D_RDR_DISPATCH, x, y, z);
     VKD3D_BREADCRUMB_AUX32(x);
     VKD3D_BREADCRUMB_AUX32(y);
     VKD3D_BREADCRUMB_AUX32(z);
@@ -19082,6 +19105,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
             break;
     }
 
+    if (list->rdr_probe)
+        vkd3d_rdr_mark(list, VKD3D_RDR_INDIRECT, max_command_count, 0, 0);
     VKD3D_BREADCRUMB_COMMAND(EXECUTE_INDIRECT);
 
     /* Need to ensure we mark action commands late so we can hit resume-path for render pass. */
@@ -23594,7 +23619,7 @@ VKD3D_METHODENTRY_NONSTATIC(ULONG) d3d12_command_queue_Release(ID3D12CommandQueu
 
         vkd3d_fence_worker_stop(&command_queue->fence_worker, device);
 
-        vkd3d_free(command_queue->rdr);
+        vkd3d_rdr_destroy(command_queue->rdr);
         vkd3d_free(command_queue->submissions);
         vkd3d_free(command_queue->wait_semaphores);
         vkd3d_free(command_queue->wait_fences);
@@ -24455,6 +24480,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
     sub.execute.cmd_count = cmd_submit_count;
     sub.execute.command_allocators = allocators;
     sub.execute.num_command_allocators = command_list_count;
+    /* A list can be reset as soon as ExecuteCommandLists returns. Capture
+     * the allocator-owned recording while we still have the original list. */
+    sub.execute.rdr_probe = command_queue->rdr && command_list_count == 1 ?
+            unsafe_impl_from_ID3D12CommandList(command_lists[0])->rdr_probe : NULL;
+    if (sub.execute.rdr_probe)
+        vkd3d_rdr_probe_submitted(sub.execute.rdr_probe);
     for (i = 0; i < command_list_count; i++)
         d3d12_command_allocator_inc_ref(allocators[i]);
     sub.execute.low_latency_frame_id = d3d12_command_queue_latency_frame_id(command_queue);
@@ -26002,6 +26033,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
                 &vkd3d_waiting_fence_release_submission, sizeof(*submission_info));
         submission_info->command_allocators = exec->command_allocators;
         submission_info->num_command_allocators = exec->num_command_allocators;
+        submission_info->rdr_probe = exec->rdr_probe;
 
         if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, &exec->timeline_cookie)))
         {
@@ -26800,7 +26832,7 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
 fail_pthread_create:
     vkd3d_fence_worker_stop(&queue->fence_worker, device);
 fail_fence_worker_start:
-    vkd3d_free(queue->rdr);
+    vkd3d_rdr_destroy(queue->rdr);
 fail_swapchain_factory:
     vkd3d_private_store_destroy(&queue->private_store);
 fail_private_store:

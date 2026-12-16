@@ -1,8 +1,27 @@
 # RDR.exe station hang on GeForce MX250
 
+## Current test — GPU progress at latency 2
+
+With GE-Proton11-18 and NVIDIA 580.196.7 the image still froze in both earlier runs. In `diag` the DIRECT timeline was at 7470 when waiting for 7471. In `gate` it was at 7421 when waiting for 7422. Both missing values belonged to accepted single-list submissions with two command buffers and no explicit wait semaphores. The preceding blit reached its timeline value. A separate post-present signal was never sampled. This leaves both earlier queue work and the contents of the command list to investigate.
+
+Copy the matching x64 DLLs as described below, then make one run from the station on the same route with this Faugus environment.
+
+```text
+PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=2 VKD3D_RDR_MODE=probe VKD3D_DEBUG=info VKD3D_LOG_FILE=C:/rdr-probe.log
+```
+
+Check for `RDRQ mode=probe`, `Ensure maximum latency of 2 frames` and `RDRQ probe target=`. Wait at least five seconds if the image freezes. Save the prefix's `drive_c/rdr-probe.log` before restarting. No validation layer, gate or external frame limit is needed. Leave the mode unset to disable the experiment.
+
+- On MX250 this mode records timestamps at the beginning and end of DIRECT lists, after the first and then every 32nd regular draw, and after dispatches and ordinary ExecuteIndirect calls. It skips multiview samples. The timestamps may change timing. If the freeze disappears, adding `VKD3D_RDR_STEP=0` keeps only the two boundary markers. A successful instrumented run alone cannot establish a fix.
+- A single-list submission retains its recording through the allocator reference held by its fence. Up to eight pools per allocator and 512 timestamps per recording are used. No pool is recycled while pending. Replays, multiple-list submissions, unsupported timestamp features and the tiler suspend/resume path may yield no usable sample.
+- The fence worker samples the first and every 1000th subsequent completed probe for comparison. On timeout it reads availability without a query wait, prints the boundary region and samples the most recent live post-present semaphore. Match that last counter handle to the `present` signal in the history. It measures queue progress, not scanout.
+- For `stalled=1`, `prefix` is the length of the initial run of available queries. `ready` counts all available queries. If they differ, progress is non-contiguous. Marker indices start at zero. Zero available queries cannot distinguish an earlier stall from delayed reporting. A complete prefix through the end leaves later work and signalling to investigate. A partial prefix can narrow down the region, but a shader hash identifies the sampled pipeline only. Intermediate commands can also be involved.
+
+## Previous tests — queue history and submission gating
+
 This branch tests whether delaying a DIRECT submission until the previous swapchain blit completes helps at two frames of latency. It does not change the default latency. Leave `VKD3D_RDR_MODE` unset for stock queue behavior.
 
-## Reproduce and compare
+### Reproduce and compare
 
 Use the same graphics settings, game files, prefix, Proton version and route out of Armadillo station. Disable external FPS caps, MangoHud, extra Vulkan layers, queue profiling and `VKD3D_CONFIG` overrides for this comparison.
 
@@ -26,7 +45,7 @@ Logs are under the game's Wine prefix in `drive_c/`. If the marker is missing, v
 
 ## Reading RDRQ
 
-- Both modes track the last 12 instrumented DIRECT submissions per queue. The first stall dumps the history. Each entry has a per-queue sequence number, latest present count, execute sequence, list and buffer counts, and up to 12 signal/wait pairs. The present count restarts on a new swapchain. The execute sequence is independent of the queue profiler's global numbering.
+- All three modes track the last 12 instrumented DIRECT submissions per queue. The first stall dumps the history. Each entry has a per-queue sequence number, latest present count, execute sequence, list and buffer counts, and up to 12 signal/wait pairs. The present count restarts on a new swapchain. The execute sequence is independent of the queue profiler's global numbering.
 - `returned=0` means the submission's return had not been recorded when sampled. Ignore `vr` for that entry. With `returned=1`, `vr=0` indicates a successful submission. GPU completion is a separate event. The history covers execute batches, wait flushes, blits and present completion signals. Other queues and some interop operations may be absent.
 - `stall` includes the live wait object and target. `vr=2` means a timeout. Counter samples with `query_vr=0` are valid at their individual query times. Historical handles are never queried. A wait with value zero may be binary. A signal in the history does not rule out an unmet dependency or a driver stall.
 - On a two-second diagnostic timeout, the original unlimited wait resumes. Finite fault/breadcrumb deadlines keep their original behavior. A process blocked elsewhere might never produce a stall dump.

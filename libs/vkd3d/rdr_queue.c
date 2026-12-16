@@ -46,6 +46,13 @@ struct vkd3d_rdr_queue
     struct rdr_history history;
     bool dumped;
 
+    /* Protect the live swapchain signal against concurrent destruction.
+     * Only the fence worker updates the sample count. */
+    pthread_mutex_t present_lock;
+    VkSemaphore present_semaphore;
+    bool probe;
+    uint64_t samples;
+
     /* Only the submission thread touches the fields below after init. */
     uint64_t execute;
     uint64_t present;
@@ -59,7 +66,7 @@ void vkd3d_rdr_init(struct d3d12_command_queue *queue)
 {
     const char *gpu = queue->device->device_info.properties2.properties.deviceName;
     char name[VKD3D_PATH_MAX], mode[32] = {0};
-    bool gate;
+    bool gate, probe;
 
     if (queue->desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
             !vkd3d_get_env_var("VKD3D_RDR_MODE", mode, sizeof(mode)) ||
@@ -68,14 +75,15 @@ void vkd3d_rdr_init(struct d3d12_command_queue *queue)
 
     mode[sizeof(mode) - 1] = '\0';
     gate = !strcmp(mode, "gate");
-    if (!gate && strcmp(mode, "diag"))
+    probe = !strcmp(mode, "probe");
+    if (!gate && !probe && strcmp(mode, "diag"))
     {
         WARN("RDRQ unknown VKD3D_RDR_MODE, ignoring.\n");
         return;
     }
-    if (gate && !strstr(gpu, "MX250"))
+    if ((gate || probe) && !strstr(gpu, "MX250"))
     {
-        WARN("RDRQ gate requires MX250, ignoring.\n");
+        WARN("RDRQ %s requires MX250, ignoring.\n", mode);
         return;
     }
 
@@ -83,8 +91,28 @@ void vkd3d_rdr_init(struct d3d12_command_queue *queue)
         return;
     spinlock_init(&queue->rdr->lock);
     queue->rdr->gate = gate;
+    if (probe && !pthread_mutex_init(&queue->rdr->present_lock, NULL))
+        queue->rdr->probe = true;
     INFO("RDRQ mode=%s queue=%p gpu=%s timeline=%#"PRIx64".\n",
             mode, queue, gpu, (uint64_t)queue->vkd3d_queue->submission_timeline);
+}
+
+void vkd3d_rdr_destroy(struct vkd3d_rdr_queue *rdr)
+{
+    if (rdr && rdr->probe)
+        pthread_mutex_destroy(&rdr->present_lock);
+    vkd3d_free(rdr);
+}
+
+void vkd3d_rdr_track_present(struct vkd3d_rdr_queue *rdr, VkSemaphore semaphore, bool destroy)
+{
+    if (!rdr->probe)
+        return;
+
+    pthread_mutex_lock(&rdr->present_lock);
+    if (!destroy || rdr->present_semaphore == semaphore)
+        rdr->present_semaphore = destroy ? VK_NULL_HANDLE : semaphore;
+    pthread_mutex_unlock(&rdr->present_lock);
 }
 
 static void rdr_copy_semaphores(struct rdr_submit *entry, unsigned int batch, bool signal,
@@ -231,17 +259,31 @@ static void rdr_dump(const struct d3d12_command_queue *queue, const char *source
 }
 
 VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *source,
-        const VkSemaphoreWaitInfo *wait, uint64_t timeout)
+        const VkSemaphoreWaitInfo *wait, uint64_t timeout, const struct vkd3d_rdr_probe *probe)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
+    struct vkd3d_rdr_queue *rdr = queue->rdr;
     VkResult vr;
 
     /* Preserve the original deadline for fault/breadcrumb runs. A diagnostic
      * timeout must never release resources that the GPU could still be using. */
     vr = VK_CALL(vkWaitSemaphores(queue->device->vk_device, wait, timeout == UINT64_MAX ? RDR_WAIT_NS : timeout));
-    if (vr != VK_SUCCESS)
+    if (vr == VK_SUCCESS && probe && !(rdr->samples++ % 1000))
+        vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], false);
+    else if (vr != VK_SUCCESS)
     {
         rdr_dump(queue, source, wait, vr);
+        if (vr == VK_TIMEOUT && rdr->probe)
+        {
+            if (probe)
+                vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], true);
+
+            pthread_mutex_lock(&rdr->present_lock);
+            if (rdr->present_semaphore)
+                rdr_log_counter(queue->device, rdr->present_semaphore);
+            pthread_mutex_unlock(&rdr->present_lock);
+            vkd3d_dbg_flush();
+        }
         if (vr == VK_TIMEOUT && timeout == UINT64_MAX)
         {
             vr = VK_CALL(vkWaitSemaphores(queue->device->vk_device, wait, UINT64_MAX));

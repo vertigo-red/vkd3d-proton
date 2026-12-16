@@ -467,7 +467,7 @@ static void dxgi_vk_swap_chain_wait_semaphore(struct dxgi_vk_swap_chain *chain,
     wait_info.semaphoreCount = 1;
     if (chain->queue->rdr)
         vr = vkd3d_rdr_wait(chain->queue, vk_timeline == chain->present.vk_complete_semaphore ?
-                "present" : "internal-blit", &wait_info, UINT64_MAX);
+                "present" : "internal-blit", &wait_info, UINT64_MAX, NULL);
     else
         vr = VK_CALL(vkWaitSemaphores(chain->queue->device->vk_device, &wait_info, UINT64_MAX));
     if (vr)
@@ -574,6 +574,8 @@ static void dxgi_vk_swap_chain_cleanup_common(struct dxgi_vk_swap_chain *chain)
     unsigned int i;
 
     VK_CALL(vkDestroySemaphore(chain->queue->device->vk_device, chain->present.vk_internal_blit_semaphore, NULL));
+    if (chain->queue->rdr)
+        vkd3d_rdr_track_present(chain->queue->rdr, chain->present.vk_complete_semaphore, true);
     VK_CALL(vkDestroySemaphore(chain->queue->device->vk_device, chain->present.vk_complete_semaphore, NULL));
     VK_CALL(vkDestroyCommandPool(chain->queue->device->vk_device, chain->present.vk_blit_command_pool, NULL));
     for (i = 0; i < ARRAY_SIZE(chain->present.vk_release_semaphores); i++)
@@ -2333,6 +2335,9 @@ static void dxgi_vk_swap_chain_present_signal_blit_semaphore(struct dxgi_vk_swap
     if (chain->queue->rdr)
         vkd3d_rdr_end_submit(chain->queue, vr);
     vkd3d_queue_release(chain->queue->vkd3d_queue);
+
+    if (chain->queue->rdr && vr == VK_SUCCESS)
+        vkd3d_rdr_track_present(chain->queue->rdr, chain->present.vk_complete_semaphore, false);
 
     /* Mark frame boundary. */
     cookie = vkd3d_queue_timeline_trace_register_swapchain_blit(

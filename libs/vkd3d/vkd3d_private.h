@@ -2779,6 +2779,8 @@ struct d3d12_command_allocator
     LONG internal_refcount;
 
     D3D12_COMMAND_LIST_TYPE type;
+    struct vkd3d_rdr_probe *rdr_probes;
+    bool rdr_probe_enabled;
 
     struct vkd3d_view **views;
     size_t views_size;
@@ -3462,6 +3464,7 @@ struct d3d12_command_list
     struct vkd3d_dgc_batch dgc_batch;
 
     struct d3d12_command_list_sequence cmd;
+    struct vkd3d_rdr_probe *rdr_probe;
 
     bool is_inside_render_pass;
     D3D12_RENDER_PASS_FLAGS render_pass_flags;
@@ -3819,6 +3822,7 @@ struct d3d12_command_queue_submission_execute
     VkCommandBufferSubmitInfo *cmd;
     uint32_t *cmd_cost;
     struct d3d12_command_allocator **command_allocators;
+    struct vkd3d_rdr_probe *rdr_probe;
     UINT cmd_count;
     UINT num_command_allocators;
     uint64_t low_latency_frame_id;
@@ -3989,7 +3993,27 @@ struct d3d12_command_queue
 };
 
 /* Optional DIRECT queue diagnostics for the RDR station hang. */
+enum vkd3d_rdr_marker
+{
+    VKD3D_RDR_BEGIN,
+    VKD3D_RDR_DRAW,
+    VKD3D_RDR_INDEXED,
+    VKD3D_RDR_DISPATCH,
+    VKD3D_RDR_INDIRECT,
+    VKD3D_RDR_END,
+};
+
+bool vkd3d_rdr_probe_enabled(const struct d3d12_device *device);
+void vkd3d_rdr_probe_reset(struct d3d12_command_allocator *allocator, bool destroy);
+void vkd3d_rdr_probe_begin(struct d3d12_command_list *list);
+void vkd3d_rdr_probe_submitted(struct vkd3d_rdr_probe *probe);
+void vkd3d_rdr_mark(struct d3d12_command_list *list, enum vkd3d_rdr_marker kind,
+        unsigned int x, unsigned int y, unsigned int z);
+void vkd3d_rdr_probe_sample(const struct d3d12_device *device, const struct vkd3d_rdr_probe *probe,
+        uint64_t target, bool stalled);
 void vkd3d_rdr_init(struct d3d12_command_queue *queue);
+void vkd3d_rdr_destroy(struct vkd3d_rdr_queue *rdr);
+void vkd3d_rdr_track_present(struct vkd3d_rdr_queue *rdr, VkSemaphore semaphore, bool destroy);
 void vkd3d_rdr_begin_submit(struct d3d12_command_queue *queue, const char *kind, uint64_t present,
         unsigned int lists, const VkSubmitInfo2 *submits, unsigned int count);
 void vkd3d_rdr_end_submit(struct d3d12_command_queue *queue, VkResult vr);
@@ -3997,7 +4021,7 @@ void vkd3d_rdr_blit_submitted(struct d3d12_command_queue *queue, unsigned int la
         const VkSemaphoreSubmitInfo *signal);
 void vkd3d_rdr_before_execute(struct d3d12_command_queue *queue);
 VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *source,
-        const VkSemaphoreWaitInfo *wait, uint64_t timeout);
+        const VkSemaphoreWaitInfo *wait, uint64_t timeout, const struct vkd3d_rdr_probe *probe);
 
 HRESULT d3d12_command_queue_create(struct d3d12_device *device,
         const D3D12_COMMAND_QUEUE_DESC *desc, uint32_t vk_family_index, struct d3d12_command_queue **queue);
