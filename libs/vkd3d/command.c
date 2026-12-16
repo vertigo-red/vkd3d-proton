@@ -9195,6 +9195,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_lis
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
+    if (list->rdr_probe)
+        vkd3d_rdr_before_draw(list, VKD3D_RDR_BEFORE_DRAW, vertex_count_per_instance,
+                instance_count, start_vertex_location, 0, start_instance_location);
+
     if (!list->predication.fallback_enabled)
         VK_CALL(vkCmdDraw(list->cmd.vk_command_buffer, vertex_count_per_instance,
                 instance_count, start_vertex_location, start_instance_location));
@@ -9271,6 +9275,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
     d3d12_command_list_check_index_buffer_strip_cut_value(list);
+
+    if (list->rdr_probe)
+        vkd3d_rdr_before_draw(list, VKD3D_RDR_BEFORE_INDEXED, index_count_per_instance,
+                instance_count, start_vertex_location, base_vertex_location, start_instance_location);
 
     if (!list->predication.fallback_enabled)
         VK_CALL(vkCmdDrawIndexed(list->cmd.vk_command_buffer, index_count_per_instance,

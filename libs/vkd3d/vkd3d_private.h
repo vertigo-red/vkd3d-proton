@@ -4001,12 +4001,17 @@ enum vkd3d_rdr_marker
     VKD3D_RDR_DISPATCH,
     VKD3D_RDR_INDIRECT,
     VKD3D_RDR_END,
+    VKD3D_RDR_BEFORE_DRAW,
+    VKD3D_RDR_BEFORE_INDEXED,
 };
 
 bool vkd3d_rdr_probe_enabled(const struct d3d12_device *device);
+bool vkd3d_rdr_probe_focused(const struct vkd3d_rdr_probe *probe);
 void vkd3d_rdr_probe_reset(struct d3d12_command_allocator *allocator, bool destroy);
 void vkd3d_rdr_probe_begin(struct d3d12_command_list *list);
 void vkd3d_rdr_probe_submitted(struct vkd3d_rdr_probe *probe);
+void vkd3d_rdr_before_draw(struct d3d12_command_list *list, enum vkd3d_rdr_marker kind,
+        unsigned int count, unsigned int instances, unsigned int first, int base, unsigned int first_instance);
 void vkd3d_rdr_mark(struct d3d12_command_list *list, enum vkd3d_rdr_marker kind,
         unsigned int x, unsigned int y, unsigned int z);
 void vkd3d_rdr_probe_sample(const struct d3d12_device *device, struct vkd3d_rdr_probe *probe,

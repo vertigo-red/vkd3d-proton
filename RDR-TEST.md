@@ -1,6 +1,23 @@
 # RDR.exe station hang on GeForce MX250
 
-## Current test — GPU progress at latency 2
+## Current test — narrow the interval between draws 4608 and 4640
+
+The first probe on GE-Proton11-19, MX250 and NVIDIA 580.196.7 reached the signal after Present 808. The next DIRECT submission timed out at 7377/7378. Queries 0 through 145 of 165 were available. The last was after draw 4608 and the next was after draw 4640. This brackets 32 regular draws and intervening work in a 5190-draw list. The last shader printed does not identify a fault.
+
+With the game closed, replace both test DLLs beside `RDR.exe` with this build's x64 pair. Leave Proton's files alone. Keep the same graphics settings and take the same route out of Armadillo. Use just these Faugus variables, without additional Vulkan layers, an external frame cap or MangoHud.
+
+```text
+PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=2 VKD3D_RDR_MODE=probe VKD3D_RDR_FOCUS=4624 VKD3D_DEBUG=info VKD3D_LOG_FILE=C:/rdr-focus.log
+```
+
+If the picture freezes, allow 6 to 10 seconds for two samples and save `drive_c/rdr-focus.log` before restarting. For normal play, remove the test pair, restore any previous files and use the working one-frame setting.
+
+- Set `VKD3D_RDR_FOCUS` to a draw number from 1 to 8192. At 4624 the probe brackets each regular draw from 4544 through 4703 with timestamps. The normal sparse intervals continue outside this window. Leave `VKD3D_RDR_STEP` unset. A step of 1 would use up the 510 interior slots near the start of the list.
+- On the first timeout, look for `stalled=1`, `focus=4624` and `RDRQ marker`. For an originally infinite wait a second two-second wait returns immediately on completion. If it times out too, compare the prefix and timeline at the same target after `RDRQ recheck`. The original indefinite wait then continues. A change in the prefix shows progress. Identical samples alone cannot prove a permanent hang.
+- `before-indexed` or `before-draw` and the matching `indexed` or `draw` bracket a draw. A gap between one draw and the next pre-draw marker also includes state setup and other commands. Availability can lag execution. Check for skipped or non-contiguous results.
+- `RDRQ recorded` is CPU metadata for nearby draws, even outside the dense window. It covers up to 8192 draws per recording and reads no buffer contents. The area is the render area. For indexed calls, `ib_required` is (first index + count) times the index stride, relative to the bound view. A stride of zero means the comparison is unavailable. These lines do not establish which commands finished on the GPU.
+
+## Previous test — GPU progress at latency 2
 
 With GE-Proton11-18 and NVIDIA 580.196.7 the image still froze in both earlier runs. In `diag` the DIRECT timeline was at 7470 when waiting for 7471. In `gate` it was at 7421 when waiting for 7422. Both missing values belonged to accepted single-list submissions with two command buffers and no explicit wait semaphores. The preceding blit reached its timeline value. A separate post-present signal was never sampled. This leaves both earlier queue work and the contents of the command list to investigate.
 

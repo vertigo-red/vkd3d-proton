@@ -312,8 +312,24 @@ VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *sou
         }
         if (vr == VK_TIMEOUT && timeout == UINT64_MAX)
         {
-            vr = VK_CALL(vkWaitSemaphores(queue->device->vk_device, wait, UINT64_MAX));
+            /* Distinguish slow progress from an unchanged prefix on the
+             * same in-flight recording. Return immediately on recovery. */
+            if (vkd3d_rdr_probe_focused(probe))
+            {
+                vr = VK_CALL(vkWaitSemaphores(queue->device->vk_device, wait, RDR_WAIT_NS));
+                INFO("RDRQ recheck target=%"PRIu64" vr=%d.\n", wait->pValues[0], vr);
+                vkd3d_dbg_flush();
+                if (vr == VK_TIMEOUT)
+                {
+                    rdr_log_counter(queue->device, wait->pSemaphores[0]);
+                    vkd3d_dbg_flush();
+                    vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], true);
+                }
+            }
+            if (vr == VK_TIMEOUT)
+                vr = VK_CALL(vkWaitSemaphores(queue->device->vk_device, wait, UINT64_MAX));
             INFO("RDRQ resumed source=%s vr=%d.\n", source, vr);
+            vkd3d_dbg_flush();
         }
     }
     return vr;
