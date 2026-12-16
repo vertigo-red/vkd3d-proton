@@ -52,6 +52,7 @@ struct vkd3d_rdr_queue
     VkSemaphore present_semaphore;
     bool track_present;
     uint64_t samples;
+    struct vkd3d_rdr_reference *reference;
 
     /* Only the submission thread touches the fields below after init. */
     uint64_t execute;
@@ -106,8 +107,11 @@ void vkd3d_rdr_init(struct d3d12_command_queue *queue)
 
 void vkd3d_rdr_destroy(struct vkd3d_rdr_queue *rdr)
 {
-    if (rdr && rdr->track_present)
+    if (!rdr)
+        return;
+    if (rdr->track_present)
         pthread_mutex_destroy(&rdr->present_lock);
+    vkd3d_free(rdr->reference);
     vkd3d_free(rdr);
 }
 
@@ -296,7 +300,7 @@ VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *sou
      * timeout must never release resources that the GPU could still be using. */
     vr = VK_CALL(vkWaitSemaphores(queue->device->vk_device, wait, timeout == UINT64_MAX ? RDR_WAIT_NS : timeout));
     if (vr == VK_SUCCESS && probe && !(rdr->samples++ % 1000))
-        vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], false);
+        vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], false, NULL);
     else if (vr != VK_SUCCESS)
     {
         rdr_dump(queue, source, wait, vr);
@@ -308,7 +312,7 @@ VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *sou
             /* Preserve the timeline evidence if the query read itself stalls. */
             vkd3d_dbg_flush();
             if (probe)
-                vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], true);
+                vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], true, rdr->reference);
         }
         if (vr == VK_TIMEOUT && timeout == UINT64_MAX)
         {
@@ -323,7 +327,7 @@ VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *sou
                 {
                     rdr_log_counter(queue->device, wait->pSemaphores[0]);
                     vkd3d_dbg_flush();
-                    vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], true);
+                    vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], true, rdr->reference);
                 }
             }
             if (vr == VK_TIMEOUT)
@@ -332,6 +336,10 @@ VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *sou
             vkd3d_dbg_flush();
         }
     }
+    /* Only the fence worker supplies a recording. Copy its metadata before
+     * the allocator reference is released and only after actual success. */
+    if (vr == VK_SUCCESS && probe)
+        vkd3d_rdr_probe_completed(&rdr->reference, probe, wait->pValues[0]);
     return vr;
 }
 

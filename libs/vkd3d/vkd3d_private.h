@@ -4007,6 +4007,9 @@ enum vkd3d_rdr_marker
 
 bool vkd3d_rdr_probe_enabled(const struct d3d12_device *device);
 bool vkd3d_rdr_probe_focused(const struct vkd3d_rdr_probe *probe);
+struct vkd3d_rdr_reference;
+void vkd3d_rdr_probe_completed(struct vkd3d_rdr_reference **reference,
+        struct vkd3d_rdr_probe *probe, uint64_t target);
 void vkd3d_rdr_probe_reset(struct d3d12_command_allocator *allocator, bool destroy);
 void vkd3d_rdr_probe_begin(struct d3d12_command_list *list);
 void vkd3d_rdr_probe_submitted(struct vkd3d_rdr_probe *probe);
@@ -4015,7 +4018,7 @@ void vkd3d_rdr_before_draw(struct d3d12_command_list *list, enum vkd3d_rdr_marke
 void vkd3d_rdr_mark(struct d3d12_command_list *list, enum vkd3d_rdr_marker kind,
         unsigned int x, unsigned int y, unsigned int z);
 void vkd3d_rdr_probe_sample(const struct d3d12_device *device, struct vkd3d_rdr_probe *probe,
-        uint64_t target, bool stalled);
+        uint64_t target, bool stalled, const struct vkd3d_rdr_reference *ref);
 void vkd3d_rdr_init(struct d3d12_command_queue *queue);
 void vkd3d_rdr_destroy(struct vkd3d_rdr_queue *rdr);
 void vkd3d_rdr_track_present(struct vkd3d_rdr_queue *rdr, VkSemaphore semaphore, bool destroy);

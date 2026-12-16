@@ -1,6 +1,23 @@
 # RDR.exe station hang on GeForce MX250
 
-## Current test — narrow the interval between draws 4608 and 4640
+## Current test — follow the stall across different draw numbers
+
+The second probe reached the post-present signal for Present 899. Two samples about two seconds apart showed 7712/7713 and the same 100 available timestamps out of 270. The last available marker followed draw 3136 and the next marker followed draw 3168 in a 4606-draw list. The previous window started at 4544. All 32 indexed draws in the new interval fit their recorded index views by byte count. These checks do not cover the index values or vertex data.
+
+Close the game. Replace the two test DLLs beside `RDR.exe` with this build's x64 pair. Preserve any original files. Keep the same prefix, version of Proton, graphics settings and route out of Armadillo. Use only these Faugus variables, without additional Vulkan layers, an external frame cap or MangoHud.
+
+```text
+PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=2 VKD3D_RDR_MODE=probe VKD3D_RDR_FOCUS=all VKD3D_DEBUG=info VKD3D_LOG_FILE=C:/rdr-all.log
+```
+
+Allow 6 to 10 seconds after a freeze for two samples. Save `drive_c/rdr-all.log` before restarting. For normal play, remove the test pair, restore any previous files and return to the working one-frame setting.
+
+- Look for `all=1`, `step=1` and `skipped=0`. In this mode, `focus=0` is expected. The first 8192 regular draws of each eligible DIRECT list get paired timestamps. There are up to 16896 timestamps per recording including boundaries, dispatches and indirect calls. Multiview, allocation failures and the query budget can leave gaps.
+- Check the last available and first unavailable marker in each sample. A gap within a pair narrows the interval to the work bracketed by the two timestamps. A gap between pairs also includes setup and other commands. Availability can lag execution. Check for non-contiguous results and a changing prefix before drawing conclusions.
+- `RDRQ reference` reports the latest successfully completed eligible single-list submission on the same queue with complete metadata for 1024 to 8192 draws. It may be from a different frame or pass. Zero draws means no reference was available. `RDRQ compare` counts matches in that reference. `pair` compares VS/PS hashes. `args_area` additionally checks the draw kind, arguments, predication fallback, render extent, color attachment count and depth attachment presence. `bindings` also compares vertex slot 0 and, for indexed calls, the index view by handle, offset, size and stride. `first_match` is the first draw with matching bindings or zero. Buffer contents, descriptors and other slots are not compared. Handles may be reused.
+- These timestamps can perturb timing. If the freeze disappears or performance drops too far, save the first log and try adding `VKD3D_RDR_STEP=8` to sample draw 1 and every eighth draw. A successful instrumented run alone cannot establish a fix.
+
+## Previous test — narrow the interval between draws 4608 and 4640
 
 The first probe on GE-Proton11-19, MX250 and NVIDIA 580.196.7 reached the signal after Present 808. The next DIRECT submission timed out at 7377/7378. Queries 0 through 145 of 165 were available. The last was after draw 4608 and the next was after draw 4640. This brackets 32 regular draws and intervening work in a 5190-draw list. The last shader printed does not identify a fault.
 
