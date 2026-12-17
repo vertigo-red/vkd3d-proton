@@ -128,6 +128,20 @@ struct dxgi_vk_swap_chain_present_request
     };
     bool low_latency_update_requested;
     bool modifies_hdr_metadata;
+    bool rdr_pace;
+};
+
+struct rdr_present_pace
+{
+    vkd3d_native_sync_handle ready;
+    /* Published by the submission thread before the swapchain blit. */
+    uint64_t frame;
+    uint64_t target;
+    /* Only the Present caller updates these fields. */
+    uint64_t samples;
+    uint64_t pending;
+    bool enabled;
+    bool render;
 };
 
 struct present_wait_entry
@@ -166,6 +180,7 @@ struct dxgi_vk_swap_chain
 
     vkd3d_native_sync_handle frame_latency_event;
     vkd3d_native_sync_handle frame_latency_event_internal;
+    struct rdr_present_pace rdr_pace;
     bool outstanding_present_request;
     uint32_t frame_latency_event_internal_wait_counts;
 
@@ -564,6 +579,7 @@ static void dxgi_vk_swap_chain_cleanup_surface(struct dxgi_vk_swap_chain *chain)
 
 static void dxgi_vk_swap_chain_cleanup_sync_objects(struct dxgi_vk_swap_chain *chain)
 {
+    vkd3d_native_sync_handle_destroy(chain->rdr_pace.ready);
     vkd3d_native_sync_handle_destroy(chain->frame_latency_event);
     vkd3d_native_sync_handle_destroy(chain->frame_latency_event_internal);
 }
@@ -1077,12 +1093,107 @@ static void dxgi_vk_swap_chain_wait_internal_handle(struct dxgi_vk_swap_chain *c
     }
 }
 
+static void dxgi_vk_swap_chain_rdr_init_pace(struct dxgi_vk_swap_chain *chain)
+{
+    struct rdr_present_pace *pace = &chain->rdr_pace;
+    char mode[32] = {0}, value[32] = {0};
+
+    /* queue->rdr already restricts this to RDR.exe DIRECT queues. */
+    if (!chain->queue->rdr || !vkd3d_get_env_var("VKD3D_RDR_PACE", value, sizeof(value)))
+        return;
+
+    vkd3d_get_env_var("VKD3D_RDR_MODE", mode, sizeof(mode));
+    value[sizeof(value) - 1] = mode[sizeof(mode) - 1] = '\0';
+    if ((strcmp(value, "submit") && strcmp(value, "render")) ||
+            (strcmp(mode, "probe") && strcmp(mode, "diag")) || chain->frame_latency_internal != 2 ||
+            !strstr(chain->queue->device->device_info.properties2.properties.deviceName, "MX250"))
+    {
+        WARN("RDRQ pace requires submit or render, probe or diag, MX250 and latency 2. Ignoring.\n");
+        return;
+    }
+
+    if (FAILED(vkd3d_native_sync_handle_create(0, VKD3D_NATIVE_SYNC_HANDLE_TYPE_EVENT, &pace->ready)))
+    {
+        WARN("RDRQ pace event creation failed. Ignoring.\n");
+        return;
+    }
+
+    pace->render = !strcmp(value, "render");
+    pace->enabled = true;
+    INFO("RDRQ pace mode=%s queue=%p.\n", value, chain->queue);
+}
+
+static void dxgi_vk_swap_chain_rdr_publish(struct dxgi_vk_swap_chain *chain, uint64_t frame)
+{
+    struct rdr_present_pace *pace = &chain->rdr_pace;
+
+    /* The worker has flushed any serializing waits. Capture its own target
+     * here, since the physical queue may also carry unrelated work. */
+    vkd3d_atomic_uint64_store_explicit(&pace->target,
+            chain->queue->last_submission_timeline_value, vkd3d_memory_order_relaxed);
+    vkd3d_atomic_uint64_store_explicit(&pace->frame, frame, vkd3d_memory_order_release);
+    if (FAILED(vkd3d_native_sync_handle_signal(pace->ready)))
+        WARN("RDRQ pace signal failed for frame=%"PRIu64".\n", frame);
+}
+
+static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
+    VkSemaphore timeline = chain->queue->vkd3d_queue->submission_timeline;
+    struct rdr_present_pace *pace = &chain->rdr_pace;
+    uint64_t start = vkd3d_get_current_time_ns();
+    uint64_t frame = chain->user.present_count;
+    uint64_t target, before = 0;
+    VkSemaphoreWaitInfo wait = {0};
+    VkResult vr = VK_SUCCESS;
+    bool pending;
+
+    /* At most one opted-in request is outstanding. On failure keep the
+     * event alive for a late callback, but never consume it again. */
+    if (!vkd3d_native_sync_handle_acquire_timeout(pace->ready, 2000) ||
+            vkd3d_atomic_uint64_load_explicit(&pace->frame, vkd3d_memory_order_acquire) != frame)
+    {
+        pace->enabled = false;
+        ERR("RDRQ pace handoff failed frame=%"PRIu64". Disabling.\n", frame);
+        return;
+    }
+
+    target = vkd3d_atomic_uint64_load_explicit(&pace->target, vkd3d_memory_order_relaxed);
+    if (target)
+        vr = VK_CALL(vkGetSemaphoreCounterValue(chain->queue->device->vk_device, timeline, &before));
+    pending = vr == VK_SUCCESS && before < target;
+    if (pace->render && pending)
+    {
+        wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wait.semaphoreCount = 1;
+        wait.pSemaphores = &timeline;
+        wait.pValues = &target;
+        vr = VK_CALL(vkWaitSemaphores(chain->queue->device->vk_device, &wait, 2000000000ull));
+    }
+
+    if (vr != VK_SUCCESS)
+    {
+        pace->enabled = false;
+        ERR("RDRQ pace failed frame=%"PRIu64" target=%"PRIu64" before=%"PRIu64" vr=%d. Disabling.\n",
+                frame, target, before, vr);
+        return;
+    }
+
+    pace->samples++;
+    pace->pending += pending;
+    if (pace->samples == 1 || (pending && pace->pending == 1) || !(pace->samples % 120))
+        INFO("RDRQ pace mode=%s frame=%"PRIu64" target=%"PRIu64" before=%"PRIu64
+                " pending=%"PRIu64"/%"PRIu64" wait_us=%"PRIu64".\n",
+                pace->render ? "render" : "submit", frame, target, before,
+                pace->pending, pace->samples, (vkd3d_get_current_time_ns() - start) / 1000);
+}
+
 static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *iface, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters)
 {
     struct dxgi_vk_swap_chain *chain = impl_from_IDXGIVkSwapChain(iface);
     struct dxgi_vk_swap_chain_present_request *request;
     struct vkd3d_queue_timeline_trace_cookie cookie;
-    bool low_latency_enable;
+    bool low_latency_enable, rdr_pace;
 
     TRACE("iface %p, SyncInterval %u, PresentFlags #%x, pPresentParameters %p.\n",
             iface, SyncInterval, PresentFlags, pPresentParameters);
@@ -1106,6 +1217,9 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *i
     request->modifies_hdr_metadata = chain->user.modifies_hdr_metadata;
     request->begin_frame_time_ns = chain->user.begin_frame_time_ns;
     request->low_latency_frame_id = 0;
+    /* DXGI_PRESENT_DO_NOT_WAIT is absent from the bundled DXGI IDL. */
+    rdr_pace = chain->rdr_pace.enabled && !(PresentFlags & 0x8u);
+    request->rdr_pace = rdr_pace;
 
     chain->user.modifies_hdr_metadata = false;
 
@@ -1184,6 +1298,9 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *i
     /* Relevant if application does not use latency fence, or we force a lower latency through VKD3D_SWAPCHAIN_FRAME_LATENCY overrides. */
     if (vkd3d_native_sync_handle_is_valid(chain->frame_latency_event_internal))
         dxgi_vk_swap_chain_wait_internal_handle(chain, low_latency_enable);
+
+    if (rdr_pace)
+        dxgi_vk_swap_chain_rdr_wait(chain);
 
     /* For latency debug purposes. Consider a frame to begin when we return from Present() with the next user index set.
      * This isn't necessarily correct if the application does WaitSingleObject() on the latency right after this call.
@@ -3170,6 +3287,9 @@ static void dxgi_vk_swap_chain_present_callback(void *chain_)
 
     next_present_count = chain->present.present_count + 1;
     next_request = &chain->request_ring[next_present_count % ARRAY_SIZE(chain->request_ring)];
+    if (next_request->rdr_pace)
+        dxgi_vk_swap_chain_rdr_publish(chain, next_present_count);
+
     if (dxgi_vk_swap_chain_request_needs_swapchain_recreation(chain, next_request, &chain->request))
         chain->present.force_swapchain_recreation = true;
 
@@ -3897,6 +4017,7 @@ static HRESULT dxgi_vk_swap_chain_init(struct dxgi_vk_swap_chain *chain, IDXGIVk
     if (FAILED(hr = dxgi_vk_swap_chain_init_frame_rate_limiter(chain)))
         goto cleanup_low_latency;
 
+    dxgi_vk_swap_chain_rdr_init_pace(chain);
     ID3D12CommandQueue_AddRef(&queue->ID3D12CommandQueue_iface);
     return S_OK;
 

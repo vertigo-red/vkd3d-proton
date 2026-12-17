@@ -1,6 +1,30 @@
 # RDR.exe station hang on GeForce MX250
 
-## Current test — follow the stall across different draw numbers
+## Current test — does returning from Present earlier matter?
+
+The five dense probes stopped at different draw numbers. In the fifth run both shader pairs around the boundary changed. The previous gate delayed the submission worker while the game could still prepare the next frame. This experiment delays the caller of Present on the same route at latency 2.
+
+Close the game. Back up any existing DLLs and put this build's x64 `d3d12.dll` and `d3d12core.dll` beside `RDR.exe`. Keep the same prefix, Proton version, graphics settings and route out of Armadillo. Replace the entire Faugus environment line. Leave shader quirks, cache overrides, validation layers, MangoHud and external frame caps off.
+
+Start with the stronger test. Save `drive_c/rdr-render.log`. If the image stops updating, leave the game open for 6 to 10 seconds for the automatic samples.
+
+```text
+PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=2 VKD3D_RDR_MODE=probe VKD3D_RDR_FOCUS=all VKD3D_RDR_PACE=render VKD3D_DEBUG=info VKD3D_LOG_FILE=C:/rdr-render.log
+```
+
+If that passes, try this control with the same DLLs and route.
+
+```text
+PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=2 VKD3D_RDR_MODE=probe VKD3D_RDR_FOCUS=all VKD3D_RDR_PACE=submit VKD3D_DEBUG=info VKD3D_LOG_FILE=C:/rdr-submit.log
+```
+
+- Both modes preserve the normal latency wait. The submission worker publishes its latest DIRECT timeline target at callback entry, after flushing queued waits and before submitting the swapchain blit. The caller waits for this handoff. Only `render` also waits for the GPU to reach that target if still pending. The target can belong to a flush following Execute. The worker continues independently. Neither mode explicitly waits for the current frame to appear on screen.
+- Check `RDRQ pace mode=` for each swapchain. `before` is the timeline counter sampled by the caller. `pending` counts samples with outstanding work out of all successful samples. `wait_us` covers the extra handoff and any extra GPU wait for the logged frame. If pending stays zero the two tests do not distinguish GPU waiting. Each extra wait has a two-second timeout. Handoff failure, a Vulkan error or timeout disables pacing on that swapchain. Check for `Disabling` even after a successful run.
+- A pass can reflect less CPU/GPU overlap or lower throughput. Repeat any positive result with `VKD3D_RDR_MODE=diag` and no `VKD3D_RDR_FOCUS` to remove timestamp overhead. Pacing is opt-in for RDR.exe DIRECT queues on MX250 at latency 2 in probe or diag mode. Leave `VKD3D_RDR_PACE` unset for the previous behavior.
+
+For regular play, remove the test pair, restore the original files and use `PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=1`.
+
+## Previous test — follow the stall across different draw numbers
 
 The second probe reached the post-present signal for Present 899. Two samples about two seconds apart showed 7712/7713 and the same 100 available timestamps out of 270. The last available marker followed draw 3136 and the next marker followed draw 3168 in a 4606-draw list. The previous window started at 4544. All 32 indexed draws in the new interval fit their recorded index views by byte count. These checks do not cover the index values or vertex data.
 
