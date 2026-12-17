@@ -1,6 +1,23 @@
 # RDR.exe station hang on GeForce MX250
 
-## Current test — does returning from Present earlier matter?
+## Current test — can the CPU start the next frame after the 1080p geometry pass?
+
+On the MX250 the station route has passed at latency 1 and with the extra pre-blit wait at latency 2, both with poor frame times at 1920 × 1080. Waiting only for submission still reproduces the hang. The last available timestamps in several stalled runs were near draws using three color attachments and depth. This is a timing experiment. The pass and the shaders have not been established as the cause.
+
+Close the game, back up any DLLs you are replacing and put both x64 DLLs from this build beside `RDR.exe`. Select 1920 × 1080 before the test and keep the same settings, prefix, Proton and route out of Armadillo. Replace the entire Faugus environment line. Leave frame caps, validation, shader overrides, overlays and dense tracing off.
+
+```text
+PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=2 VKD3D_RDR_MODE=probe VKD3D_RDR_PACE=geometry VKD3D_DEBUG=info VKD3D_LOG_FILE=C:/rdr-1080p-geometry.log VKD3D_QUEUE_PROFILE=C:/rdr-1080p-geometry.json
+```
+
+Save the log and profile from `drive_c`. Play for at least 40 seconds past the station if possible. If it freezes, leave the game open for 6 to 10 seconds for the automatic timeout dump.
+
+- In probe mode, `geometry` replaces periodic and per-draw samples with timestamps at list boundaries and after the first tracked draw, dispatch or indirect command outside each group of 1920 × 1080 draws with three color attachments and depth. Only the last such transition in a large, single-use, single-list Execute is eligible. A later unclosed group invalidates it.
+- At latency 2, Present still waits for the normal latency handle and the submission thread. It can stop the extra render wait if the matching timestamp is available while Execute is still pending. Missing or ambiguous markers, skipped samples or exhausted polling fall back to the full pre-blit wait. No fence or allocator is released by this test. No resolution, shader or FPS setting is changed.
+- Check `RDRQ pace mode=geometry` and `RDRQ geometry` on the gameplay swapchain. `execute` is the matched timeline target, `draw` the marker's draw count and `early` the decision for that frame. `eligible` counts frames where a candidate was actually polled. `hits` counts early returns out of all samples on this chain. Zero hits cannot show that earlier overlap is stable. A `Disabling` message means pacing failed.
+- Remove the test DLLs, restore the original pair and use `PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=1` to return to the stock workaround.
+
+## Previous test — does returning from Present earlier matter?
 
 The five dense probes stopped at different draw numbers. In the fifth run both shader pairs around the boundary changed. The previous gate delayed the submission worker while the game could still prepare the next frame. This experiment delays the caller of Present on the same route at latency 2.
 

@@ -47,6 +47,8 @@ struct vkd3d_rdr_probe
     uint32_t submissions;
     unsigned int step, count, draws, skipped, focus;
     bool all;
+    bool geometry, in_geometry;
+    unsigned int geometry_index;
     unsigned int query_count;
     size_t marker_capacity;
     unsigned int detail_count;
@@ -111,7 +113,7 @@ void vkd3d_rdr_probe_begin(struct d3d12_command_list *list)
     VkQueryPoolCreateInfo info = {0};
     struct vkd3d_rdr_probe *probe;
     unsigned int used = 0;
-    char step[16] = {0}, focus[16] = {0}, *end;
+    char step[16] = {0}, focus[16] = {0}, pace[32] = {0}, *end;
     unsigned long center;
     VkResult vr;
 
@@ -136,6 +138,18 @@ void vkd3d_rdr_probe_begin(struct d3d12_command_list *list)
         {
             step[sizeof(step) - 1] = '\0';
             probe->step = strtoul(step, NULL, 10);
+        }
+
+        if (vkd3d_get_env_var("VKD3D_RDR_PACE", pace, sizeof(pace)))
+        {
+            pace[sizeof(pace) - 1] = '\0';
+            if (!strcmp(pace, "geometry"))
+            {
+                /* Do not collect per-draw details or periodic timestamps. */
+                probe->geometry = true;
+                probe->all = false;
+                probe->focus = probe->step = 0;
+            }
         }
 
         /* Reserve room for dispatches and the boundaries even when the
@@ -169,6 +183,8 @@ void vkd3d_rdr_probe_begin(struct d3d12_command_list *list)
     VK_CALL(vkResetQueryPool(list->device->vk_device, probe->pool, 0, probe->query_count));
     VK_CALL(vkCmdResetQueryPool(list->cmd.vk_command_buffer, probe->pool, 0, probe->query_count));
     probe->draws = probe->skipped = probe->detail_count = 0;
+    probe->in_geometry = false;
+    probe->geometry_index = 0;
     probe->submissions = 0;
     list->rdr_probe = probe;
     vkd3d_rdr_mark(list, VKD3D_RDR_BEGIN, 0, 0, 0);
@@ -295,13 +311,67 @@ void vkd3d_rdr_before_draw(struct d3d12_command_list *list, enum vkd3d_rdr_marke
     }
 }
 
+/* Use the first operation outside each matching group as a conservative
+ * boundary. A later group invalidates the previous candidate even if this
+ * list ends before we can record another timestamp. Slot zero is BEGIN. */
+static bool rdr_geometry_boundary(const struct d3d12_command_list *list, enum vkd3d_rdr_marker kind)
+{
+    struct vkd3d_rdr_probe *probe = list->rdr_probe;
+
+    if (kind == VKD3D_RDR_DRAW || kind == VKD3D_RDR_INDEXED)
+    {
+        probe->draws++;
+        if (list->rendering_info.info.renderArea.extent.width == 1920 &&
+                list->rendering_info.info.renderArea.extent.height == 1080 &&
+                list->rendering_info.info.colorAttachmentCount == 3 && list->rendering_info.info.pDepthAttachment)
+        {
+            probe->in_geometry = true;
+            probe->geometry_index = 0;
+            return false;
+        }
+    }
+
+    if (!probe->in_geometry)
+        return false;
+    probe->in_geometry = false;
+    probe->geometry_index = probe->count;
+    return true;
+}
+
+/* Called with the recording pinned by the worker. Never wait on a query
+ * or let a timestamp substitute for actual fence completion. */
+bool vkd3d_rdr_probe_geometry_ready(const struct d3d12_device *device,
+        const struct vkd3d_rdr_probe *probe, unsigned int *draw)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    unsigned int index = probe->geometry_index;
+    uint64_t data[2] = {0};
+    VkResult vr;
+
+    if (!index || index + 1 >= probe->count || probe->skipped || probe->draws < RDR_REFERENCE_MIN_DRAWS ||
+            probe->markers[probe->count - 1].kind != VKD3D_RDR_END ||
+            vkd3d_atomic_uint32_load_explicit(&probe->submissions, vkd3d_memory_order_relaxed) != 1)
+        return false;
+
+    *draw = probe->markers[index].draw;
+    vr = VK_CALL(vkGetQueryPoolResults(device->vk_device, probe->pool, index, 1, sizeof(data), data, sizeof(data),
+            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT));
+    return vr == VK_SUCCESS && data[1] &&
+            vkd3d_atomic_uint32_load_explicit(&probe->submissions, vkd3d_memory_order_relaxed) == 1;
+}
+
 void vkd3d_rdr_mark(struct d3d12_command_list *list, enum vkd3d_rdr_marker kind,
         unsigned int x, unsigned int y, unsigned int z)
 {
     struct vkd3d_rdr_probe *probe = list->rdr_probe;
     struct rdr_marker marker;
 
-    if (kind != VKD3D_RDR_BEGIN && kind != VKD3D_RDR_END)
+    if (probe->geometry && kind != VKD3D_RDR_BEGIN && kind != VKD3D_RDR_END)
+    {
+        if (!rdr_geometry_boundary(list, kind))
+            return;
+    }
+    else if (kind != VKD3D_RDR_BEGIN && kind != VKD3D_RDR_END)
     {
         if (!probe->step)
             return;

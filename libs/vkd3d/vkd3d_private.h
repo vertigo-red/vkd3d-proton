@@ -4019,6 +4019,10 @@ void vkd3d_rdr_mark(struct d3d12_command_list *list, enum vkd3d_rdr_marker kind,
         unsigned int x, unsigned int y, unsigned int z);
 void vkd3d_rdr_probe_sample(const struct d3d12_device *device, struct vkd3d_rdr_probe *probe,
         uint64_t target, bool stalled, const struct vkd3d_rdr_reference *ref);
+bool vkd3d_rdr_probe_geometry_ready(const struct d3d12_device *device,
+        const struct vkd3d_rdr_probe *probe, unsigned int *draw);
+uint64_t vkd3d_rdr_geometry_target(const struct d3d12_command_queue *queue);
+bool vkd3d_rdr_geometry_test(const struct d3d12_command_queue *queue, uint64_t target, unsigned int *draw);
 void vkd3d_rdr_init(struct d3d12_command_queue *queue);
 void vkd3d_rdr_destroy(struct vkd3d_rdr_queue *rdr);
 void vkd3d_rdr_track_present(struct vkd3d_rdr_queue *rdr, VkSemaphore semaphore, bool destroy);

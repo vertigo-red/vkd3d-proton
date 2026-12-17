@@ -51,6 +51,10 @@ struct vkd3d_rdr_queue
     pthread_mutex_t present_lock;
     VkSemaphore present_semaphore;
     bool track_present;
+    bool geometry;
+    /* Borrowed only inside the fence wait, protected by present_lock. */
+    const struct vkd3d_rdr_probe *active_probe;
+    uint64_t active_target;
     uint64_t samples;
     struct vkd3d_rdr_reference *reference;
 
@@ -66,7 +70,7 @@ struct vkd3d_rdr_queue
 void vkd3d_rdr_init(struct d3d12_command_queue *queue)
 {
     const char *gpu = queue->device->device_info.properties2.properties.deviceName;
-    char name[VKD3D_PATH_MAX], mode[32] = {0};
+    char name[VKD3D_PATH_MAX], mode[32] = {0}, pace[32] = {0};
     bool gate, probe;
 
     if (queue->desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
@@ -98,6 +102,11 @@ void vkd3d_rdr_init(struct d3d12_command_queue *queue)
             queue->rdr->track_present = true;
         else
             WARN("RDRQ post-present tracking unavailable.\n");
+        if (queue->rdr->track_present && vkd3d_get_env_var("VKD3D_RDR_PACE", pace, sizeof(pace)))
+        {
+            pace[sizeof(pace) - 1] = '\0';
+            queue->rdr->geometry = !strcmp(pace, "geometry");
+        }
         if (!queue->vkd3d_queue->timestamp_bits || !vkd3d_rdr_probe_enabled(queue->device))
             WARN("RDRQ GPU timestamps unavailable on this device or queue.\n");
     }
@@ -185,6 +194,52 @@ void vkd3d_rdr_end_submit(struct d3d12_command_queue *queue, VkResult vr)
     entry->result = vr;
     entry->returned = true;
     spinlock_release(&rdr->lock);
+}
+
+static bool rdr_signals_target(const struct rdr_submit *entry, VkSemaphore semaphore, uint64_t target)
+{
+    return entry->returned && entry->result == VK_SUCCESS && entry->count && entry->semaphores[0].signal &&
+            entry->semaphores[0].handle == (uint64_t)semaphore && entry->semaphores[0].value == target;
+}
+
+/* Called by the sole writer of the history, before recording this blit.
+ * Only accept a single-list Execute, optionally followed by its flush. */
+uint64_t vkd3d_rdr_geometry_target(const struct d3d12_command_queue *queue)
+{
+    const struct rdr_history *history = &queue->rdr->history;
+    VkSemaphore timeline = queue->vkd3d_queue->submission_timeline;
+    uint64_t target = queue->last_submission_timeline_value;
+    const struct rdr_submit *last, *entry;
+
+    if (!queue->rdr->geometry || !history->count || !target)
+        return 0;
+    last = entry = &history->entries[(history->count - 1) % ARRAY_SIZE(history->entries)];
+    if (!strcmp(last->kind, "flush"))
+    {
+        if (history->count < 2 || !rdr_signals_target(last, timeline, target))
+            return 0;
+        entry = &history->entries[(history->count - 2) % ARRAY_SIZE(history->entries)];
+        target--;
+    }
+    if (strcmp(entry->kind, "execute") || entry->lists != 1 || entry->execute != last->execute ||
+            entry->present != last->present || !rdr_signals_target(entry, timeline, target))
+        return 0;
+
+    return target;
+}
+
+bool vkd3d_rdr_geometry_test(const struct d3d12_command_queue *queue, uint64_t target, unsigned int *draw)
+{
+    struct vkd3d_rdr_queue *rdr = queue->rdr;
+    bool ready = false;
+
+    if (!rdr->geometry || !target)
+        return false;
+    pthread_mutex_lock(&rdr->present_lock);
+    if (rdr->active_probe && rdr->active_target == target)
+        ready = vkd3d_rdr_probe_geometry_ready(queue->device, rdr->active_probe, draw);
+    pthread_mutex_unlock(&rdr->present_lock);
+    return ready;
 }
 
 static void rdr_log_counter(const struct d3d12_device *device, VkSemaphore semaphore)
@@ -296,9 +351,25 @@ VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *sou
     struct vkd3d_rdr_queue *rdr = queue->rdr;
     VkResult vr;
 
+    /* Only the DIRECT fence worker supplies a probe. Withdraw it before
+     * returning the allocator reference or reading it for a stall dump. */
+    if (probe && rdr->geometry)
+    {
+        pthread_mutex_lock(&rdr->present_lock);
+        rdr->active_target = wait->pValues[0];
+        rdr->active_probe = probe;
+        pthread_mutex_unlock(&rdr->present_lock);
+    }
+
     /* Preserve the original deadline for fault/breadcrumb runs. A diagnostic
      * timeout must never release resources that the GPU could still be using. */
     vr = VK_CALL(vkWaitSemaphores(queue->device->vk_device, wait, timeout == UINT64_MAX ? RDR_WAIT_NS : timeout));
+    if (probe && rdr->geometry)
+    {
+        pthread_mutex_lock(&rdr->present_lock);
+        rdr->active_probe = NULL;
+        pthread_mutex_unlock(&rdr->present_lock);
+    }
     if (vr == VK_SUCCESS && probe && !(rdr->samples++ % 1000))
         vkd3d_rdr_probe_sample(queue->device, probe, wait->pValues[0], false, NULL);
     else if (vr != VK_SUCCESS)

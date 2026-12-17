@@ -137,9 +137,12 @@ struct rdr_present_pace
     /* Published by the submission thread before the swapchain blit. */
     uint64_t frame;
     uint64_t target;
+    uint64_t geometry_target;
+    bool geometry;
     /* Only the Present caller updates these fields. */
     uint64_t samples;
     uint64_t pending;
+    uint64_t eligible, hits;
     bool enabled;
     bool render;
 };
@@ -1104,11 +1107,12 @@ static void dxgi_vk_swap_chain_rdr_init_pace(struct dxgi_vk_swap_chain *chain)
 
     vkd3d_get_env_var("VKD3D_RDR_MODE", mode, sizeof(mode));
     value[sizeof(value) - 1] = mode[sizeof(mode) - 1] = '\0';
-    if ((strcmp(value, "submit") && strcmp(value, "render")) ||
+    pace->geometry = !strcmp(value, "geometry") && !strcmp(mode, "probe");
+    if ((!pace->geometry && strcmp(value, "submit") && strcmp(value, "render")) ||
             (strcmp(mode, "probe") && strcmp(mode, "diag")) || chain->frame_latency_internal != 2 ||
             !strstr(chain->queue->device->device_info.properties2.properties.deviceName, "MX250"))
     {
-        WARN("RDRQ pace requires submit or render, probe or diag, MX250 and latency 2. Ignoring.\n");
+        WARN("RDRQ pace requires submit/render (probe or diag) or geometry (probe), MX250 and latency 2. Ignoring.\n");
         return;
     }
 
@@ -1118,7 +1122,7 @@ static void dxgi_vk_swap_chain_rdr_init_pace(struct dxgi_vk_swap_chain *chain)
         return;
     }
 
-    pace->render = !strcmp(value, "render");
+    pace->render = pace->geometry || !strcmp(value, "render");
     pace->enabled = true;
     INFO("RDRQ pace mode=%s queue=%p.\n", value, chain->queue);
 }
@@ -1131,9 +1135,48 @@ static void dxgi_vk_swap_chain_rdr_publish(struct dxgi_vk_swap_chain *chain, uin
      * here, since the physical queue may also carry unrelated work. */
     vkd3d_atomic_uint64_store_explicit(&pace->target,
             chain->queue->last_submission_timeline_value, vkd3d_memory_order_relaxed);
+    if (pace->geometry)
+        vkd3d_atomic_uint64_store_explicit(&pace->geometry_target,
+                vkd3d_rdr_geometry_target(chain->queue), vkd3d_memory_order_relaxed);
     vkd3d_atomic_uint64_store_explicit(&pace->frame, frame, vkd3d_memory_order_release);
     if (FAILED(vkd3d_native_sync_handle_signal(pace->ready)))
         WARN("RDRQ pace signal failed for frame=%"PRIu64".\n", frame);
+}
+
+/* Use short waits on the original timeline to avoid spinning. A marker
+ * can only shorten this optional Present delay. Bound both the number of
+ * query reads and the total wait, including the render fallback. */
+static VkResult dxgi_vk_swap_chain_rdr_wait_geometry(const struct d3d12_command_queue *queue,
+        const VkSemaphoreWaitInfo *wait, uint64_t execute, unsigned int *draw, bool *early)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
+    const uint64_t budget = 2000000000ull, slice = 1000000ull;
+    uint64_t start = vkd3d_get_current_time_ns(), elapsed = 0, current;
+    unsigned int i;
+    VkResult vr;
+
+    for (i = 0; i < 64 && elapsed < budget - slice; i++)
+    {
+        vr = VK_CALL(vkWaitSemaphores(queue->device->vk_device, wait, slice));
+        if (vr != VK_TIMEOUT)
+            return vr;
+
+        if (vkd3d_rdr_geometry_test(queue, execute, draw))
+        {
+            vr = VK_CALL(vkGetSemaphoreCounterValue(queue->device->vk_device, wait->pSemaphores[0], &current));
+            if (vr != VK_SUCCESS || current >= wait->pValues[0])
+                return vr;
+            if (current < execute)
+            {
+                *early = true;
+                return VK_SUCCESS;
+            }
+            break;
+        }
+        elapsed = vkd3d_get_current_time_ns() - start;
+    }
+    elapsed = vkd3d_get_current_time_ns() - start;
+    return VK_CALL(vkWaitSemaphores(queue->device->vk_device, wait, elapsed < budget ? budget - elapsed : 0));
 }
 
 static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain)
@@ -1143,10 +1186,11 @@ static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain)
     struct rdr_present_pace *pace = &chain->rdr_pace;
     uint64_t start = vkd3d_get_current_time_ns();
     uint64_t frame = chain->user.present_count;
-    uint64_t target, before = 0;
+    uint64_t target, before = 0, execute = 0;
+    unsigned int draw = 0;
     VkSemaphoreWaitInfo wait = {0};
     VkResult vr = VK_SUCCESS;
-    bool pending;
+    bool pending, early = false;
 
     /* At most one opted-in request is outstanding. On failure keep the
      * event alive for a late callback, but never consume it again. */
@@ -1168,7 +1212,12 @@ static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain)
         wait.semaphoreCount = 1;
         wait.pSemaphores = &timeline;
         wait.pValues = &target;
-        vr = VK_CALL(vkWaitSemaphores(chain->queue->device->vk_device, &wait, 2000000000ull));
+        if (pace->geometry)
+            execute = vkd3d_atomic_uint64_load_explicit(&pace->geometry_target, vkd3d_memory_order_relaxed);
+        if (execute > before && execute <= target)
+            vr = dxgi_vk_swap_chain_rdr_wait_geometry(chain->queue, &wait, execute, &draw, &early);
+        else
+            vr = VK_CALL(vkWaitSemaphores(chain->queue->device->vk_device, &wait, 2000000000ull));
     }
 
     if (vr != VK_SUCCESS)
@@ -1181,11 +1230,20 @@ static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain)
 
     pace->samples++;
     pace->pending += pending;
-    if (pace->samples == 1 || (pending && pace->pending == 1) || !(pace->samples % 120))
+    pace->eligible += !!draw;
+    pace->hits += early;
+    if (pace->samples == 1 || (pending && pace->pending == 1) || !(pace->samples % 120) ||
+            (draw && pace->eligible == 1) || (early && pace->hits == 1))
+    {
         INFO("RDRQ pace mode=%s frame=%"PRIu64" target=%"PRIu64" before=%"PRIu64
                 " pending=%"PRIu64"/%"PRIu64" wait_us=%"PRIu64".\n",
-                pace->render ? "render" : "submit", frame, target, before,
+                pace->geometry ? "geometry" : (pace->render ? "render" : "submit"), frame, target, before,
                 pace->pending, pace->samples, (vkd3d_get_current_time_ns() - start) / 1000);
+        if (pace->geometry)
+            INFO("RDRQ geometry frame=%"PRIu64" execute=%"PRIu64" draw=%u early=%u eligible=%"PRIu64
+                    " hits=%"PRIu64"/%"PRIu64".\n", frame, execute, draw, (unsigned int)early,
+                    pace->eligible, pace->hits, pace->samples);
+    }
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *iface, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters)
