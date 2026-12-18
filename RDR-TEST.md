@@ -1,6 +1,23 @@
 # RDR.exe station hang on GeForce MX250
 
-## Current test — can the CPU start the next frame after the 1080p geometry pass?
+## Current test — leave time for CPU preparation on the 1080p station route
+
+With VSync and triple buffering off at 1920 × 1080, the geometry run passed the station but released Present only about 4 ms before observed DIRECT completion. Across the first 38 comparable intervals the next CPU submission followed that completion by a median 9.37 ms. Without pacing it led completion by 18.38 ms and the run stalled. This tests an intermediate lead. The ordering is a correlation and a timestamp on the host does not identify a bad shader or resource.
+
+Close the game, back up any DLLs being replaced and put the two x64 DLLs from the same package beside `RDR.exe`. Keep both settings off, use the same prefix and route, disable external frame caps and overlays, and replace the entire Faugus environment line.
+
+```text
+PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=2 VKD3D_RDR_MODE=diag VKD3D_RDR_PACE=overlap VKD3D_RDR_LEAD_MS=10 VKD3D_DEBUG=info VKD3D_LOG_FILE=C:/rdr-1080p-overlap.log VKD3D_QUEUE_PROFILE=C:/rdr-1080p-overlap.json
+```
+
+Play for 40–60 seconds beyond the station if possible. If it hangs, wait 6–10 seconds before closing. Save both files from `drive_c` before repeating. Remove the experimental DLLs, restore the previous pair and return to `PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=1` for the one-frame workaround.
+
+- `overlap` is opt-in for RDR.exe, MX250, diag and latency 2. At 1920 × 1080 with sync interval zero the caller estimates the time remaining after the normal latency wait. The wait thread publishes the preceding frame number and time only after its post-present semaphore wait succeeds on the path without a present ID. A missing, stale or outlying sample falls back to the full extra render wait. Other sizes and nonzero sync intervals also use this fallback in this mode.
+- The estimate rises immediately with longer work and decays by one quarter of the difference on shorter frames. The time outside Present adapts in the opposite direction. Requested lead is the smallest of the configured ceiling (integer 1–12 ms, default 10), one third of the work estimate and the estimated CPU interval less 2.5 ms. This is a prediction, not a bound on actual overlap. Work outside 12–50 ms or CPU time outside (2.5, 50] ms resets the estimates.
+- Only the caller's optional wait may end on this short deadline. The normal latency wait, fence worker and allocator lifetime rules are unchanged. No draw instrumentation or FPS limiter is required.
+- Check `RDRQ pace mode=overlap` and `RDRQ overlap` on the gameplay chain. `estimate_us` and `budget_us` are the current estimate and wait budget. `prev_lead_us` measures the previous return to the wait thread's completion observation, clamped to zero. `late` counts usable samples whose completion was observed after the next Present entry. `eligible` counts timed attempts and `hits` counts expired short waits out of all samples on this chain. These are CPU observations. Check for `Disabling` and compare the queue trace before interpreting the result. A lower lead ceiling is a more conservative test.
+
+## Previous test — can the CPU start the next frame after the 1080p geometry pass?
 
 On the MX250 the station route has passed at latency 1 and with the extra pre-blit wait at latency 2, both with poor frame times at 1920 × 1080. Waiting only for submission still reproduces the hang. The last available timestamps in several stalled runs were near draws using three color attachments and depth. This is a timing experiment. The pass and the shaders have not been established as the cause.
 

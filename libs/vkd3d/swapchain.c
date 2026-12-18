@@ -139,7 +139,13 @@ struct rdr_present_pace
     uint64_t target;
     uint64_t geometry_target;
     bool geometry;
+    /* Only use the wait thread's completion time for the matching frame. */
+    unsigned int lead_ms;
+    spinlock_t progress_lock;
+    uint64_t completed_frame, completed_ns;
     /* Only the Present caller updates these fields. */
+    uint64_t previous_frame, previous_start_ns, previous_return_ns;
+    uint64_t estimate_ns, cpu_ns, late_count;
     uint64_t samples;
     uint64_t pending;
     uint64_t eligible, hits;
@@ -468,7 +474,7 @@ static void dxgi_vk_swap_chain_drain_swapchain_fences(struct dxgi_vk_swap_chain 
             dxgi_vk_swap_chain_ensure_unsignaled_swapchain_fence(chain, i);
 }
 
-static void dxgi_vk_swap_chain_wait_semaphore(struct dxgi_vk_swap_chain *chain,
+static VkResult dxgi_vk_swap_chain_wait_semaphore(struct dxgi_vk_swap_chain *chain,
         VkSemaphore vk_timeline, uint64_t value)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
@@ -476,7 +482,7 @@ static void dxgi_vk_swap_chain_wait_semaphore(struct dxgi_vk_swap_chain *chain,
     VkResult vr;
 
     if (!value)
-        return;
+        return VK_SUCCESS;
 
     memset(&wait_info, 0, sizeof(wait_info));
     wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
@@ -490,11 +496,12 @@ static void dxgi_vk_swap_chain_wait_semaphore(struct dxgi_vk_swap_chain *chain,
         vr = VK_CALL(vkWaitSemaphores(chain->queue->device->vk_device, &wait_info, UINT64_MAX));
     if (vr)
         ERR("Failed to wait for present semaphore, vr %d.\n", vr);
+    return vr;
 }
 
-static void dxgi_vk_swap_chain_drain_complete_semaphore(struct dxgi_vk_swap_chain *chain, uint64_t value)
+static VkResult dxgi_vk_swap_chain_drain_complete_semaphore(struct dxgi_vk_swap_chain *chain, uint64_t value)
 {
-    dxgi_vk_swap_chain_wait_semaphore(chain, chain->present.vk_complete_semaphore, value);
+    return dxgi_vk_swap_chain_wait_semaphore(chain, chain->present.vk_complete_semaphore, value);
 }
 
 static void dxgi_vk_swap_chain_drain_internal_blit_semaphore(struct dxgi_vk_swap_chain *chain, uint64_t value)
@@ -1099,7 +1106,9 @@ static void dxgi_vk_swap_chain_wait_internal_handle(struct dxgi_vk_swap_chain *c
 static void dxgi_vk_swap_chain_rdr_init_pace(struct dxgi_vk_swap_chain *chain)
 {
     struct rdr_present_pace *pace = &chain->rdr_pace;
-    char mode[32] = {0}, value[32] = {0};
+    char mode[32] = {0}, value[32] = {0}, lead[16] = {0};
+    unsigned int lead_ms = 0;
+    bool overlap;
 
     /* queue->rdr already restricts this to RDR.exe DIRECT queues. */
     if (!chain->queue->rdr || !vkd3d_get_env_var("VKD3D_RDR_PACE", value, sizeof(value)))
@@ -1108,12 +1117,29 @@ static void dxgi_vk_swap_chain_rdr_init_pace(struct dxgi_vk_swap_chain *chain)
     vkd3d_get_env_var("VKD3D_RDR_MODE", mode, sizeof(mode));
     value[sizeof(value) - 1] = mode[sizeof(mode) - 1] = '\0';
     pace->geometry = !strcmp(value, "geometry") && !strcmp(mode, "probe");
-    if ((!pace->geometry && strcmp(value, "submit") && strcmp(value, "render")) ||
+    overlap = !strcmp(value, "overlap") && !strcmp(mode, "diag");
+    if ((!pace->geometry && !overlap && strcmp(value, "submit") && strcmp(value, "render")) ||
             (strcmp(mode, "probe") && strcmp(mode, "diag")) || chain->frame_latency_internal != 2 ||
             !strstr(chain->queue->device->device_info.properties2.properties.deviceName, "MX250"))
     {
-        WARN("RDRQ pace requires submit/render (probe or diag) or geometry (probe), MX250 and latency 2. Ignoring.\n");
+        WARN("RDRQ pace requires submit/render (probe or diag), geometry (probe) or overlap (diag), MX250 and latency 2. Ignoring.\n");
         return;
+    }
+
+    if (overlap)
+    {
+        lead_ms = 10;
+        if (vkd3d_get_env_var("VKD3D_RDR_LEAD_MS", lead, sizeof(lead)))
+        {
+            unsigned long parsed;
+            lead[sizeof(lead) - 1] = '\0';
+            parsed = strtoul(lead, NULL, 10);
+            if (parsed >= 1 && parsed <= 12 && strspn(lead, "0123456789") == strlen(lead))
+                lead_ms = (unsigned int)parsed;
+            else
+                WARN("RDRQ invalid VKD3D_RDR_LEAD_MS, using 10 ms.\n");
+        }
+        spinlock_init(&pace->progress_lock);
     }
 
     if (FAILED(vkd3d_native_sync_handle_create(0, VKD3D_NATIVE_SYNC_HANDLE_TYPE_EVENT, &pace->ready)))
@@ -1122,7 +1148,8 @@ static void dxgi_vk_swap_chain_rdr_init_pace(struct dxgi_vk_swap_chain *chain)
         return;
     }
 
-    pace->render = pace->geometry || !strcmp(value, "render");
+    pace->lead_ms = lead_ms;
+    pace->render = pace->geometry || overlap || !strcmp(value, "render");
     pace->enabled = true;
     INFO("RDRQ pace mode=%s queue=%p.\n", value, chain->queue);
 }
@@ -1179,7 +1206,50 @@ static VkResult dxgi_vk_swap_chain_rdr_wait_geometry(const struct d3d12_command_
     return VK_CALL(vkWaitSemaphores(queue->device->vk_device, wait, elapsed < budget ? budget - elapsed : 0));
 }
 
-static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain)
+/* Measure from the end of the normal latency wait to the wait worker's
+ * observation of the post-present semaphore. Predict only an optional
+ * delay. A zero budget always means a full render wait. */
+static uint64_t rdr_overlap_budget(struct rdr_present_pace *pace, uint64_t frame,
+        uint64_t enter, uint64_t start, uint64_t *previous_lead)
+{
+    uint64_t completed, work, cpu, lead;
+
+    spinlock_acquire(&pace->progress_lock);
+    completed = pace->completed_frame == frame - 1 ? pace->completed_ns : 0;
+    spinlock_release(&pace->progress_lock);
+
+    if (!pace->previous_frame || pace->previous_frame != frame - 1 ||
+            completed <= pace->previous_start_ns || completed > start ||
+            enter <= pace->previous_return_ns || enter > start)
+        goto reset;
+
+    work = completed - pace->previous_start_ns;
+    cpu = enter - pace->previous_return_ns;
+    if (work < 12000000 || work > 50000000 || cpu <= 2500000 || cpu > 50000000)
+        goto reset;
+
+    if (completed > pace->previous_return_ns)
+        *previous_lead = completed - pace->previous_return_ns;
+    if (completed > enter)
+        pace->late_count++;
+
+    /* Adapt immediately to longer GPU or shorter CPU intervals. Ease in
+     * the opposite direction. Keep 2.5 ms in reserve and wait through
+     * at least two thirds of the estimated work unless the target signals. */
+    pace->estimate_ns = max(work, (3 * pace->estimate_ns + work) / 4);
+    lead = min(pace->lead_ms * (uint64_t)1000000, pace->estimate_ns / 3);
+    if (pace->cpu_ns && pace->cpu_ns < cpu)
+        cpu = (3 * pace->cpu_ns + cpu) / 4;
+    pace->cpu_ns = cpu;
+    lead = min(lead, cpu - 2500000);
+    return pace->estimate_ns - lead;
+
+reset:
+    pace->cpu_ns = pace->estimate_ns = 0;
+    return 0;
+}
+
+static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain, uint64_t enter)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
     VkSemaphore timeline = chain->queue->vkd3d_queue->submission_timeline;
@@ -1187,6 +1257,7 @@ static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain)
     uint64_t start = vkd3d_get_current_time_ns();
     uint64_t frame = chain->user.present_count;
     uint64_t target, before = 0, execute = 0;
+    uint64_t budget = 0, previous_lead = 0, elapsed;
     unsigned int draw = 0;
     VkSemaphoreWaitInfo wait = {0};
     VkResult vr = VK_SUCCESS;
@@ -1216,6 +1287,18 @@ static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain)
             execute = vkd3d_atomic_uint64_load_explicit(&pace->geometry_target, vkd3d_memory_order_relaxed);
         if (execute > before && execute <= target)
             vr = dxgi_vk_swap_chain_rdr_wait_geometry(chain->queue, &wait, execute, &draw, &early);
+        else if (pace->lead_ms && enter && (budget = rdr_overlap_budget(pace, frame, enter, start, &previous_lead)))
+        {
+            elapsed = vkd3d_get_current_time_ns() - start;
+            vr = VK_CALL(vkWaitSemaphores(chain->queue->device->vk_device, &wait, elapsed < budget ? budget - elapsed : 0));
+            /* This is a deadline for returning from Present only. The fence
+             * worker still waits for the real signal and owns the resources. */
+            if (vr == VK_TIMEOUT)
+            {
+                early = true;
+                vr = VK_SUCCESS;
+            }
+        }
         else
             vr = VK_CALL(vkWaitSemaphores(chain->queue->device->vk_device, &wait, 2000000000ull));
     }
@@ -1228,17 +1311,31 @@ static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain)
         return;
     }
 
+    if (pace->lead_ms)
+    {
+        pace->previous_frame = pending && enter ? frame : 0;
+        pace->previous_start_ns = start;
+        pace->previous_return_ns = vkd3d_get_current_time_ns();
+        if (!pace->previous_frame)
+            pace->cpu_ns = pace->estimate_ns = 0;
+    }
+
     pace->samples++;
     pace->pending += pending;
-    pace->eligible += !!draw;
+    pace->eligible += (draw || budget);
     pace->hits += early;
     if (pace->samples == 1 || (pending && pace->pending == 1) || !(pace->samples % 120) ||
-            (draw && pace->eligible == 1) || (early && pace->hits == 1))
+            ((draw || budget) && pace->eligible == 1) || (early && pace->hits == 1))
     {
         INFO("RDRQ pace mode=%s frame=%"PRIu64" target=%"PRIu64" before=%"PRIu64
                 " pending=%"PRIu64"/%"PRIu64" wait_us=%"PRIu64".\n",
-                pace->geometry ? "geometry" : (pace->render ? "render" : "submit"), frame, target, before,
-                pace->pending, pace->samples, (vkd3d_get_current_time_ns() - start) / 1000);
+                pace->lead_ms ? "overlap" : (pace->geometry ? "geometry" : (pace->render ? "render" : "submit")),
+                frame, target, before, pace->pending, pace->samples, (vkd3d_get_current_time_ns() - start) / 1000);
+        if (pace->lead_ms)
+            INFO("RDRQ overlap frame=%"PRIu64" limit_ms=%u estimate_us=%"PRIu64" budget_us=%"PRIu64
+                    " prev_lead_us=%"PRIu64" late=%"PRIu64" eligible=%"PRIu64" hits=%"PRIu64"/%"PRIu64".\n",
+                    frame, pace->lead_ms, pace->estimate_ns / 1000, budget / 1000, previous_lead / 1000,
+                    pace->late_count, pace->eligible, pace->hits, pace->samples);
         if (pace->geometry)
             INFO("RDRQ geometry frame=%"PRIu64" execute=%"PRIu64" draw=%u early=%u eligible=%"PRIu64
                     " hits=%"PRIu64"/%"PRIu64".\n", frame, execute, draw, (unsigned int)early,
@@ -1252,6 +1349,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *i
     struct dxgi_vk_swap_chain_present_request *request;
     struct vkd3d_queue_timeline_trace_cookie cookie;
     bool low_latency_enable, rdr_pace;
+    uint64_t rdr_enter = 0;
 
     TRACE("iface %p, SyncInterval %u, PresentFlags #%x, pPresentParameters %p.\n",
             iface, SyncInterval, PresentFlags, pPresentParameters);
@@ -1347,6 +1445,10 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *i
 
     chain->user.index = (chain->user.index + 1) % chain->desc.BufferCount;
 
+    if (rdr_pace && chain->rdr_pace.lead_ms && !SyncInterval &&
+            chain->desc.Width == 1920 && chain->desc.Height == 1080)
+        rdr_enter = vkd3d_get_current_time_ns();
+
     cookie = vkd3d_queue_timeline_trace_register_present_block(
             &chain->queue->device->queue_timeline_trace,
             chain->queue->device->frame_markers.present ?
@@ -1358,7 +1460,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *i
         dxgi_vk_swap_chain_wait_internal_handle(chain, low_latency_enable);
 
     if (rdr_pace)
-        dxgi_vk_swap_chain_rdr_wait(chain);
+        dxgi_vk_swap_chain_rdr_wait(chain, rdr_enter);
 
     /* For latency debug purposes. Consider a frame to begin when we return from Present() with the next user index set.
      * This isn't necessarily correct if the application does WaitSingleObject() on the latency right after this call.
@@ -3806,7 +3908,15 @@ static void *dxgi_vk_swap_chain_wait_worker(void *chain_)
         }
         else
         {
-            dxgi_vk_swap_chain_drain_complete_semaphore(chain, entry.present_count);
+            struct rdr_present_pace *pace = &chain->rdr_pace;
+            if (dxgi_vk_swap_chain_drain_complete_semaphore(chain, entry.present_count) == VK_SUCCESS && pace->lead_ms)
+            {
+                uint64_t now = vkd3d_get_current_time_ns();
+                spinlock_acquire(&pace->progress_lock);
+                pace->completed_ns = now;
+                pace->completed_frame = entry.present_count;
+                spinlock_release(&pace->progress_lock);
+            }
         }
 
         end_frame_time_ns = vkd3d_get_current_time_ns();
