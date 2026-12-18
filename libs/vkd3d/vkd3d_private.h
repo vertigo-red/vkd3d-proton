@@ -3465,6 +3465,7 @@ struct d3d12_command_list
 
     struct d3d12_command_list_sequence cmd;
     struct vkd3d_rdr_probe *rdr_probe;
+    uint64_t rdr_graphics_tables;
 
     bool is_inside_render_pass;
     D3D12_RENDER_PASS_FLAGS render_pass_flags;
@@ -4004,6 +4005,20 @@ enum vkd3d_rdr_marker
     VKD3D_RDR_BEFORE_DRAW,
     VKD3D_RDR_BEFORE_INDEXED,
 };
+
+struct vkd3d_rdr_guard;
+struct vkd3d_rdr_usage;
+void vkd3d_rdr_guard_init(struct d3d12_device *device);
+void vkd3d_rdr_guard_destroy(struct vkd3d_rdr_guard *guard);
+void vkd3d_rdr_guard_report(struct vkd3d_rdr_guard *guard, const char *reason);
+void vkd3d_rdr_usage_reset(struct vkd3d_rdr_usage **usage);
+void vkd3d_rdr_usage_draw(struct vkd3d_rdr_usage *usage, const struct d3d12_command_list *list);
+const struct vkd3d_rdr_usage *vkd3d_rdr_probe_usage(const struct vkd3d_rdr_probe *probe);
+void vkd3d_rdr_guard_publish(struct vkd3d_rdr_guard *guard, const struct vkd3d_rdr_usage *usage,
+        VkSemaphore semaphore, uint64_t target);
+void vkd3d_rdr_guard_retire(struct vkd3d_rdr_guard *guard, VkSemaphore semaphore, uint64_t completed);
+void vkd3d_rdr_guard_write(struct d3d12_device *device, vkd3d_cpu_descriptor_va_t dst,
+        unsigned int count, const char *kind);
 
 bool vkd3d_rdr_probe_enabled(const struct d3d12_device *device);
 bool vkd3d_rdr_probe_focused(const struct vkd3d_rdr_probe *probe);
@@ -5944,6 +5959,7 @@ struct d3d12_device
     pthread_mutex_t mutex;
     pthread_mutex_t global_submission_mutex;
     spinlock_t low_latency_swapchain_spinlock;
+    struct vkd3d_rdr_guard *rdr_guard;
 
     VkPhysicalDeviceMemoryProperties memory_properties;
 

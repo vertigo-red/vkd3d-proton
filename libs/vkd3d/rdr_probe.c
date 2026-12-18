@@ -55,7 +55,13 @@ struct vkd3d_rdr_probe
     size_t detail_capacity;
     struct rdr_draw *details;
     struct rdr_marker *markers;
+    struct vkd3d_rdr_usage *usage;
 };
+
+const struct vkd3d_rdr_usage *vkd3d_rdr_probe_usage(const struct vkd3d_rdr_probe *probe)
+{
+    return probe ? probe->usage : NULL;
+}
 
 bool vkd3d_rdr_probe_enabled(const struct d3d12_device *device)
 {
@@ -95,6 +101,7 @@ void vkd3d_rdr_probe_reset(struct d3d12_command_allocator *allocator, bool destr
         if (destroy)
         {
             VK_CALL(vkDestroyQueryPool(allocator->device->vk_device, probe->pool, NULL));
+            vkd3d_free(probe->usage);
             vkd3d_free(probe->details);
             vkd3d_free(probe->markers);
             vkd3d_free(probe);
@@ -186,6 +193,9 @@ void vkd3d_rdr_probe_begin(struct d3d12_command_list *list)
     probe->in_geometry = false;
     probe->geometry_index = 0;
     probe->submissions = 0;
+    list->rdr_graphics_tables = 0;
+    if (list->device->rdr_guard)
+        vkd3d_rdr_usage_reset(&probe->usage);
     list->rdr_probe = probe;
     vkd3d_rdr_mark(list, VKD3D_RDR_BEGIN, 0, 0, 0);
 }
@@ -270,6 +280,8 @@ void vkd3d_rdr_before_draw(struct d3d12_command_list *list, enum vkd3d_rdr_marke
     struct rdr_marker marker;
     struct rdr_draw *d;
 
+    if (probe->usage)
+        vkd3d_rdr_usage_draw(probe->usage, list);
     if (!vkd3d_rdr_probe_focused(probe))
         return;
 

@@ -318,6 +318,9 @@ static void rdr_dump(const struct d3d12_command_queue *queue, const char *source
         }
     }
 
+    if (first)
+        vkd3d_rdr_guard_report(device->rdr_guard, "stall");
+
     /* Flush metadata even if a driver query below fails to return. */
     vkd3d_dbg_flush();
     if (vr != VK_TIMEOUT)
@@ -407,6 +410,10 @@ VkResult vkd3d_rdr_wait(const struct d3d12_command_queue *queue, const char *sou
             vkd3d_dbg_flush();
         }
     }
+    if (vr == VK_SUCCESS && queue->device->rdr_guard && wait->semaphoreCount == 1 &&
+            wait->pSemaphores[0] == queue->vkd3d_queue->submission_timeline)
+        vkd3d_rdr_guard_retire(queue->device->rdr_guard, wait->pSemaphores[0], wait->pValues[0]);
+
     /* Only the fence worker supplies a recording. Copy its metadata before
      * the allocator reference is released and only after actual success. */
     if (vr == VK_SUCCESS && probe)

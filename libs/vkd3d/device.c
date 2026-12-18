@@ -4012,6 +4012,7 @@ static void d3d12_device_destroy(struct d3d12_device *device)
     vkd3d_cleanup_format_info(device);
     vkd3d_memory_info_cleanup(&device->memory_info, device);
     vkd3d_address_binding_tracker_cleanup(&device->address_binding_tracker, device);
+    vkd3d_rdr_guard_destroy(device->rdr_guard);
     vkd3d_queue_timeline_trace_cleanup(&device->queue_timeline_trace);
     vkd3d_shader_debug_ring_cleanup(&device->debug_ring, device);
 #ifdef VKD3D_ENABLE_PROFILING
@@ -5755,6 +5756,8 @@ static void STDMETHODCALLTYPE d3d12_device_CreateConstantBufferView_default(d3d1
 
     TRACE("iface %p, desc %p, descriptor %#zx.\n", iface, desc, descriptor.ptr);
 
+    if (device->rdr_guard)
+        vkd3d_rdr_guard_write(device, descriptor.ptr, 1, "cbv");
     d3d12_desc_create_cbv(descriptor.ptr, device, desc);
 }
 
@@ -5791,6 +5794,8 @@ static void STDMETHODCALLTYPE d3d12_device_CreateShaderResourceView_default(d3d1
     TRACE("iface %p, resource %p, desc %p, descriptor %#zx.\n",
             iface, resource, desc, descriptor.ptr);
 
+    if (device->rdr_guard)
+        vkd3d_rdr_guard_write(device, descriptor.ptr, 1, "srv");
     d3d12_desc_create_srv(descriptor.ptr, device, impl_from_ID3D12Resource(resource), desc);
 }
 
@@ -5866,6 +5871,8 @@ static void STDMETHODCALLTYPE d3d12_device_CreateUnorderedAccessView_default(d3d
     TRACE("iface %p, resource %p, counter_resource %p, desc %p, descriptor %#zx.\n",
             iface, resource, counter_resource, desc, descriptor.ptr);
 
+    if (device->rdr_guard)
+        vkd3d_rdr_guard_write(device, descriptor.ptr, 1, "uav");
     d3d12_desc_create_uav(descriptor.ptr,
             device, d3d12_resource_,
             impl_from_ID3D12Resource(counter_resource), desc);
@@ -5963,6 +5970,8 @@ static void STDMETHODCALLTYPE d3d12_device_CreateSampler_default(d3d12_device_if
 
     memcpy(&desc2, desc, sizeof(*desc));
     desc2.Flags = D3D12_SAMPLER_FLAG_NONE;
+    if (device->rdr_guard)
+        vkd3d_rdr_guard_write(device, descriptor.ptr, 1, "sampler");
     d3d12_desc_create_sampler(descriptor.ptr, device, &desc2);
 }
 
@@ -5993,6 +6002,8 @@ static void STDMETHODCALLTYPE d3d12_device_CreateSampler2_default(d3d12_device_i
 
     TRACE("iface %p, desc %p, descriptor %#zx.\n", iface, desc, descriptor.ptr);
 
+    if (device->rdr_guard)
+        vkd3d_rdr_guard_write(device, descriptor.ptr, 1, "sampler2");
     d3d12_desc_create_sampler(descriptor.ptr, device, desc);
 }
 
@@ -6054,6 +6065,8 @@ static inline void d3d12_device_copy_descriptors(struct d3d12_device *device,
         {
             case D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:
             case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
+                if (device->rdr_guard)
+                    vkd3d_rdr_guard_write(device, dst.ptr, copy_count, "copy");
                 d3d12_desc_copy(dst.ptr, src.ptr, copy_count,
                         descriptor_heap_type, device);
                 break;
@@ -6649,6 +6662,8 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_default(d3d12_d
     if (VKD3D_EXPECT_TRUE(descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
             descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER))
     {
+        if (device->rdr_guard)
+            vkd3d_rdr_guard_write(device, dst_descriptor_range_offset.ptr, descriptor_count, "simple");
         /* Not quite as fast as embedded, but still not bad. */
         d3d12_device_copy_descriptors_cbv_srv_uav_sampler(device,
                 dst_descriptor_range_offset, src_descriptor_range_offset,
@@ -11115,6 +11130,10 @@ HRESULT d3d12_device_create(struct vkd3d_instance *instance,
         pthread_mutex_unlock(&d3d12_device_map_mutex);
         return E_INVALIDARG;
     }
+
+    /* The guard instruments only the default CPU descriptor entry points. */
+    if (object->ID3D12Device_iface.lpVtbl == &d3d12_device_vtbl_default)
+        vkd3d_rdr_guard_init(object);
 
     TRACE("Created device %p (dummy d3d12_device_AddRef for debug grep purposes).\n", object);
 

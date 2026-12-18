@@ -91,6 +91,7 @@ vkd3d_src = [
   'swapchain.c',
   'rdr_queue.c',
   'rdr_probe.c',
+  'rdr_guard.c',
   'queue_timeline.c',
   'address_binding_tracker.c',
   'workgraphs.c'

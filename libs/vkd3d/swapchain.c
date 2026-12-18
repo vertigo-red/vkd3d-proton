@@ -149,6 +149,8 @@ struct rdr_present_pace
     uint64_t samples;
     uint64_t pending;
     uint64_t eligible, hits;
+    uint64_t guard_last_ns, guard_sum_ns, guard_sorted_ns[60];
+    unsigned int guard_count, guard_slow;
     bool enabled;
     bool render;
 };
@@ -1343,6 +1345,33 @@ static void dxgi_vk_swap_chain_rdr_wait(struct dxgi_vk_swap_chain *chain, uint64
     }
 }
 
+/* Keep the one-run test self-contained in the text log. Measure the same
+ * Present region as the queue profile, including stalls between calls. */
+static void rdr_guard_frame(struct rdr_present_pace *pace, uint64_t frame, uint64_t now)
+{
+    uint64_t ns;
+    unsigned int i;
+
+    if (pace->guard_last_ns && now > pace->guard_last_ns)
+    {
+        ns = now - pace->guard_last_ns;
+        pace->guard_sum_ns += ns;
+        pace->guard_slow += ns > 50000000;
+        for (i = pace->guard_count++; i && pace->guard_sorted_ns[i - 1] > ns; i--)
+            pace->guard_sorted_ns[i] = pace->guard_sorted_ns[i - 1];
+        pace->guard_sorted_ns[i] = ns;
+        if (pace->guard_count == ARRAY_SIZE(pace->guard_sorted_ns))
+        {
+            INFO("RDRQ guard frames end=%"PRIu64" intervals=60 total_us=%"PRIu64
+                    " p95_us=%"PRIu64" over50=%u.\n", frame, pace->guard_sum_ns / 1000,
+                    pace->guard_sorted_ns[56] / 1000, pace->guard_slow);
+            pace->guard_sum_ns = 0;
+            pace->guard_slow = pace->guard_count = 0;
+        }
+    }
+    pace->guard_last_ns = now;
+}
+
 static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *iface, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters)
 {
     struct dxgi_vk_swap_chain *chain = impl_from_IDXGIVkSwapChain(iface);
@@ -1445,6 +1474,8 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_Present(IDXGIVkSwapChain2 *i
 
     chain->user.index = (chain->user.index + 1) % chain->desc.BufferCount;
 
+    if (rdr_pace && chain->queue->device->rdr_guard)
+        rdr_guard_frame(&chain->rdr_pace, chain->user.present_count, vkd3d_get_current_time_ns());
     if (rdr_pace && chain->rdr_pace.lead_ms && !SyncInterval &&
             chain->desc.Width == 1920 && chain->desc.Height == 1080)
         rdr_enter = vkd3d_get_current_time_ns();

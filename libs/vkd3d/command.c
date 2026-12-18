@@ -14566,6 +14566,8 @@ static void d3d12_command_list_set_descriptor_heaps_buffers(struct d3d12_command
             current_sampler_va == list->descriptor_heap.buffers.db.heap_va_sampler)
         return;
 
+    if (list->rdr_probe)
+        list->rdr_graphics_tables = 0;
     list->descriptor_heap.buffers.global_heap_dirty = true;
     /* Invalidation is a bit more aggressive for descriptor buffers.
      * We also need to invalidate any push descriptors. */
@@ -14658,6 +14660,8 @@ static void d3d12_command_list_set_root_signature(struct d3d12_command_list *lis
     if (bindings->root_signature == root_signature)
         return;
 
+    if (list->rdr_probe && bindings == &list->graphics_bindings)
+        list->rdr_graphics_tables = 0;
     bindings->root_signature = root_signature;
     bindings->static_sampler_set = VK_NULL_HANDLE;
 
@@ -14781,6 +14785,8 @@ static inline void d3d12_command_list_set_descriptor_table(struct d3d12_command_
 
     assert(index < ARRAY_SIZE(bindings->descriptor_tables));
     bindings->descriptor_tables[index] = d3d12_desc_heap_offset_from_gpu_handle(base_descriptor);
+    if (list->rdr_probe && bindings == &list->graphics_bindings && index < 64)
+        list->rdr_graphics_tables |= 1ull << index;
 
     if (root_signature)
     {
@@ -26042,6 +26048,9 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
         submission_info->command_allocators = exec->command_allocators;
         submission_info->num_command_allocators = exec->num_command_allocators;
         submission_info->rdr_probe = exec->rdr_probe;
+        if (command_queue->device->rdr_guard && command_queue->rdr)
+            vkd3d_rdr_guard_publish(command_queue->device->rdr_guard, vkd3d_rdr_probe_usage(exec->rdr_probe),
+                    fence_info.vk_semaphore, fence_info.vk_semaphore_value);
 
         if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, &exec->timeline_cookie)))
         {

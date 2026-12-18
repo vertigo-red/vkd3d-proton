@@ -1,6 +1,24 @@
 # RDR.exe station hang on GeForce MX250
 
-## Current test — leave time for CPU preparation on the 1080p station route
+## One-run descriptor write check for the MX250
+
+At 1920 × 1080 the 10 ms overlap run hung with DIRECT at 6209 waiting for 6210. Across the 303 complete transitions after the load, the next CPU submission was recorded after the preceding DIRECT completion, yet Present routinely returned earlier. An earlier 720p test showed similar ordering. This experiment targets the interval when the game can change state while prior work is still in flight.
+
+Close the game. Back up the current pair outside the game directory and place the matching x64 DLLs from this build beside `RDR.exe`. Leave VSync and triple buffering off, keep 1920 × 1080 and the same prefix and Proton. Use only these test variables in Faugus.
+
+```text
+PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=2 VKD3D_RDR_MODE=probe VKD3D_RDR_PACE=submit VKD3D_RDR_GUARD=1 VKD3D_DEBUG=info VKD3D_LOG_FILE=C:/rdr-guard.log
+```
+
+Play normally for about a minute after loading or until the first freeze. If it hangs, allow 6 seconds for the ordinary stall dump. Only `drive_c/rdr-guard.log` is needed. No JSON, manual timestamps or timing sweep. Back up this log before another launch. To revert, remove the experimental pair, restore any original game-local DLLs and use `PROTON_NO_NTSYNC=1 VKD3D_SWAPCHAIN_LATENCY_FRAMES=1`.
+
+- Check for `RDRQ guard enabled` and `RDRQ pace mode=submit`. The latter waits for the submission handoff. No predictive deadline or per-frame render wait is added. Only the default non-mutable descriptor-buffer path in probe mode on RDR.exe / MX250 is instrumented.
+- The recording collects finite, explicitly bound graphics table ranges on ordinary draws. Successful single-list DIRECT submissions publish a copy of the slot maps keyed by heap identity and the device-owned timeline. The CPU create and copy paths look for a destination intersecting published ranges. The latest matching target per timeline is checked without holding the guard mutex. A pending match gets a wait with a 250 ms timeout. A query or wait error disables further protection and lets the original write proceed. The original fence worker still requires actual completion.
+- `tracked` counts submissions with ranges. `missing` counts submissions without a usable recording, including multi-list submissions. `dropped` counts unavailable flight slots or targets. `skipped` counts omitted ranges. Storage covers eight submissions, four heaps per recording and a combined capacity of two 1M-slot heaps plus two 4096-slot heaps. Ranges larger than 4096 or outside the heap are omitted.
+- `writes` counts intercepted shader-visible destination spans. `active` counts those checked with a published submission. `matches` counts matching timelines, `retired` those already complete at query time, `waits` pending matches, `completed` successful extra waits and `wait_us` their cumulative CPU cost including any timeouts. `errors` and `disabled` invalidate a protection claim. Stats are device totals. In each block of 60 Present intervals, divide 60000000 by `total_us` for the application rate. The log also shows nearest-rank p95 and intervals over 50 ms.
+- The shader may never read a matching slot or may have finished reading it. Rewrites may have identical contents. This is a conservative test of timing and destination ranges. Directly indexed heaps, root views, mapped upload data, compute/indirect work and writes before publication are outside its scope. A pass alone cannot establish cause.
+
+## Previous test — leave time for CPU preparation on the 1080p station route
 
 With VSync and triple buffering off at 1920 × 1080, the geometry run passed the station but released Present only about 4 ms before observed DIRECT completion. Across the first 38 comparable intervals the next CPU submission followed that completion by a median 9.37 ms. Without pacing it led completion by 18.38 ms and the run stalled. This tests an intermediate lead. The ordering is a correlation and a timestamp on the host does not identify a bad shader or resource.
 
